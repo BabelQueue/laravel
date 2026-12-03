@@ -9,6 +9,8 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+## [1.11.0] - 2026-12-03
+
 ### Changed
 - **Requires PHP 8.3+** (was `^8.2`; ADR-0042). The CI matrix drops PHP 8.2 and now runs 8.3 and 8.4.
 - Requires Laravel 11.52+ / 12.57+ (the SQS connector already needed it): `illuminate/support` and `illuminate/queue` are now `^11.52|^12.57` (were `^11.0|^12.0`).
