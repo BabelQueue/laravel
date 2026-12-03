@@ -20,8 +20,8 @@ wire contract are documented at **[babelqueue.com](https://babelqueue.com)**.
 
 ## Requirements
 
-- PHP `^8.2`
-- Laravel `^11.0 | ^12.0`
+- PHP `^8.3`
+- Laravel `^11.52 | ^12.57`
 - Redis **or** RabbitMQ
 
 ## Installation
