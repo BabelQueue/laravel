@@ -24,17 +24,17 @@
         "source": "https://github.com/BabelQueue/laravel"
     },
     "require": {
-        "php": "^8.2",
+        "php": "^8.3",
         "babelqueue/php-sdk": "^1.26.0",
-        "illuminate/support": "^11.0|^12.0",
-        "illuminate/queue": "^11.0|^12.0",
+        "illuminate/support": "^11.52|^12.57",
+        "illuminate/queue": "^11.52|^12.57",
         "php-amqplib/php-amqplib": "^3.7"
     },
     "require-dev": {
         "aws/aws-sdk-php": "^3.0",
         "larastan/larastan": "^3.0",
         "orchestra/testbench": "^9.0|^10.0",
-        "phpunit/phpunit": "^10.5|^11.0",
+        "phpunit/phpunit": "^11.5|^12.5",
         "predis/predis": "^2.2 || ^3.0",
         "stomp-php/stomp-php": "^5.0"
     },

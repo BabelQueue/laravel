@@ -9,6 +9,13 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+## [1.11.0] - 2026-12-03
+
+### Changed
+- **Requires PHP 8.3+** (was `^8.2`; ADR-0042). The CI matrix drops PHP 8.2 and now runs 8.3 and 8.4.
+- Requires Laravel 11.52+ / 12.57+ (the SQS connector already needed it): `illuminate/support` and `illuminate/queue` are now `^11.52|^12.57` (were `^11.0|^12.0`).
+- Dev tooling: PHPUnit `^11.5 | ^12.5` (was `^10.5 | ^11.0`). No production code or wire-format change; the envelope stays at `schema_version: 1`.
+
 ## [1.10.0] - 2026-10-26
 
 Aligns the conformance report with ADR-0037 (conformance v1.8.0). **One default changes**: the DLQ name on
