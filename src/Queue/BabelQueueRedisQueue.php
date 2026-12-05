@@ -313,6 +313,32 @@ LUA;
     }
 
     /**
+     * The raw body with a numeric top-level `attempts` set to 0 and every other byte untouched; any other body
+     * (not JSON, not an object, no numeric `attempts`) is returned as it is. The retry counterpart of
+     * {@see releasedBody()}: `queue:retry` resets the counter without a decode/encode round trip.
+     */
+    public static function bodyWithAttemptsReset(string $rawBody): string
+    {
+        try {
+            $decoded = json_decode($rawBody, false, 512, JSON_THROW_ON_ERROR);
+        } catch (\JsonException) {
+            return $rawBody;
+        }
+
+        if (! $decoded instanceof \stdClass || ! (is_int($decoded->attempts ?? null) || is_float($decoded->attempts ?? null))) {
+            return $rawBody;
+        }
+
+        $span = self::lastTopLevelAttemptsSpan($rawBody);
+
+        if ($span === null) {
+            return $rawBody;
+        }
+
+        return substr($rawBody, 0, $span[0]).'0'.substr($rawBody, $span[1]);
+    }
+
+    /**
      * Byte offsets `[start, end)` of the value of the last top-level `attempts` member of a JSON object
      * that already decoded successfully, or null when there is none.
      *

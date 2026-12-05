@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace BabelQueue;
 
+use BabelQueue\Console\BabelQueueRetryCommand;
 use BabelQueue\Consumer\BabelQueueDispatcher;
 use BabelQueue\Consumer\DeadLetterPublisher;
 use BabelQueue\Idempotency\IdempotencyStore;
@@ -15,6 +16,9 @@ use BabelQueue\Queue\Connectors\BabelQueueArtemisConnector;
 use BabelQueue\Queue\Connectors\BabelQueueRabbitConnector;
 use BabelQueue\Queue\Connectors\BabelQueueRedisConnector;
 use BabelQueue\Queue\Connectors\BabelQueueSqsConnector;
+use BabelQueue\Queue\Failed\BabelQueueUuidFailedJobProvider;
+use Illuminate\Queue\Console\RetryCommand;
+use Illuminate\Queue\Failed\DatabaseUuidFailedJobProvider;
 use Illuminate\Contracts\Foundation\Application;
 use Illuminate\Queue\QueueManager;
 use Illuminate\Support\ServiceProvider;
@@ -74,6 +78,32 @@ class BabelQueueServiceProvider extends ServiceProvider
                 $idempotencyEnabled ? $app->make(IdempotencyStore::class) : null,
                 (int) ($idempotency['ttl'] ?? 3600),
             );
+        });
+
+        // The Laravel 11/12 default failer (`database-uuids`) needs a top-level `uuid` in the body, which a
+        // BabelQueue envelope must not carry (frozen wire envelope). Swap it for a subclass that derives the
+        // row's uuid on the failer path only; every other failer, and a stock Laravel payload, is untouched.
+        $this->app->extend('queue.failer', static function (mixed $failer, Application $app): mixed {
+            // Exact class: an application's own subclass (or the wrapper itself) is left alone.
+            if (! $failer instanceof DatabaseUuidFailedJobProvider || $failer::class !== DatabaseUuidFailedJobProvider::class) {
+                return $failer;
+            }
+
+            /** @var array<string, mixed> $config */
+            $config = (array) $app['config']->get('queue.failed', []);
+
+            return new BabelQueueUuidFailedJobProvider(
+                $app['db'],
+                $config['database'] ?? null,
+                (string) ($config['table'] ?? 'failed_jobs'),
+            );
+        });
+
+        // Laravel's `queue:retry` re-encodes the stored payload (json_decode/json_encode), turning an empty `data`
+        // object into `[]`. For a failed job of a `babelqueue-*` connection the replacement pushes the body back
+        // byte for byte (only `attempts` is reset); every other job keeps Laravel's own retry.
+        $this->app->extend(RetryCommand::class, static function (mixed $command): mixed {
+            return $command::class === RetryCommand::class ? new BabelQueueRetryCommand() : $command;
         });
 
         // Producer facade service (BabelQueue\Facades\BabelQueue → publish()).

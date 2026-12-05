@@ -9,6 +9,49 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+### Fixed
+- **A failed BabelQueue message is recorded in `failed_jobs` with the default `database-uuids` failer.** Laravel 11/12's
+  default `queue.failed.driver` reads the row's `uuid` from the payload's top-level `uuid`, which a BabelQueue envelope never
+  carries (the wire envelope is frozen), so with the DLQ disabled a versionless or `schema_version: 2` body, or a valid job
+  whose handler throws, raised `Undefined array key "uuid"` after the job was deleted and the message was lost. The service
+  provider now swaps that failer for a subclass that derives the `uuid` on the failer path only: `meta.id` when it is a valid
+  UUID no row uses yet, else a new UUID. The `payload` column keeps the original body and nothing is added to the envelope or
+  the queue; a standard Laravel job payload and the `database`, `file`, `dynamodb` and `null` failers are untouched. Only the
+  stock `DatabaseUuidFailedJobProvider` class itself is swapped: an application's own subclass is left alone. A rare
+  concurrent duplicate `meta.id` (unique violation on insert) is retried once under a fresh uuid instead of losing the row.
+- **`queue:retry` puts a failed BabelQueue message back byte for byte.** Laravel's command re-encodes the stored payload
+  with `json_decode`/`json_encode`, which turned an empty `data` object into `[]` (and `{"opts":{}}` into `{"opts":[]}`,
+  and a non-JSON poison body into `null`), a different envelope that other SDKs reject or mistype (`empty-data`, GR-3).
+  For a failed job that came from a `babelqueue-*` connection the command (`BabelQueue\Console\BabelQueueRetryCommand`,
+  registered over the stock `RetryCommand` only when the application has not replaced it) now pushes the stored body back
+  untouched except that a numeric top-level `attempts` is reset to 0. Standard Laravel jobs keep Laravel's own retry.
+
+## [1.11.1] - 2026-12-05
+
+Aligns the Redis consumer with `error-handling.md` section 7 and `message-envelope.md` section 8 rule 2 (conformance
+1.12.0): a body whose `meta.schema_version` is missing, `null` or not `1` is poison. The envelope stays at
+`schema_version: 1` and nothing on the wire changes.
+
+### Fixed
+- **A versionless Redis body is poison at reservation.** `BabelQueueJob::isPoison()` now also reports a body that has an
+  identity but no supported `meta.schema_version` (an explicit other value, a `meta` without it, a `null` one, or no
+  `meta` at all), although the reserve script decodes and re-encodes it. It is quarantined in `fire()` before the
+  dispatcher, so the handler is never called and `on_unknown_urn` (`delete`, `release`) has no say: with the DLQ enabled the
+  raw body is dead-lettered with reason `poison`; with the DLQ disabled it goes to `failed_jobs` (ADR-0037 decision 4, no
+  change in destination). Before, with the DLQ disabled such a body was thrown as an `InvalidEnvelopeException` and
+  retried by the worker until it exhausted its tries. An identity-less body keeps its own rule (ADR-0036 decision 4).
+- Regression tests cover every versionless shape for the DLQ-enabled and DLQ-disabled paths.
+
+### Changed
+- Vendored conformance suite moved from 1.8.0 to 1.12.0, closing the 1.9-1.11 gap: the core-scope section
+  `payload_schema_keywords` (1.10.0) now has a runner (`CoreConformanceSections`), the `redis_layout` runner derives the
+  `poison` outcome from the version gate as well as from the reserve script (1.12.0), and CI / release pin
+  `BQ_CONFORMANCE_VERSION` 1.12.0. The `otel` sections are out of scope for this package and are not run.
+- The Redis runner asserts the `redis_layout.dlq_key` block (ADR-0043) through the real dead-letter routes (`BabelQueueJob::fail()`,
+  `BabelQueueDispatcher::quarantinePoison()`); `legacy_dlq_key` is reported as `skip` citing ADR-0033 like the other `legacy_*` blocks.
+- Requires `babelqueue/php-sdk` `^1.29.0` (was `^1.26.0`): the conformance runner needs the payload validator's union
+  `type`, `maxLength` and keyword warnings (php-sdk 1.29.0). No production code path of this package uses them.
+
 ## [1.11.0] - 2026-12-03
 
 ### Changed
