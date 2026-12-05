@@ -47,6 +47,8 @@ Aligns the Redis consumer with `error-handling.md` section 7 and `message-envelo
   `payload_schema_keywords` (1.10.0) now has a runner (`CoreConformanceSections`), the `redis_layout` runner derives the
   `poison` outcome from the version gate as well as from the reserve script (1.12.0), and CI / release pin
   `BQ_CONFORMANCE_VERSION` 1.12.0. The `otel` sections are out of scope for this package and are not run.
+- The Redis runner asserts the `redis_layout.dlq_key` block (ADR-0043) through the real dead-letter routes (`BabelQueueJob::fail()`,
+  `BabelQueueDispatcher::quarantinePoison()`); `legacy_dlq_key` is reported as `skip` citing ADR-0033 like the other `legacy_*` blocks.
 - Requires `babelqueue/php-sdk` `^1.29.0` (was `^1.26.0`): the conformance runner needs the payload validator's union
   `type`, `maxLength` and keyword warnings (php-sdk 1.29.0). No production code path of this package uses them.
 

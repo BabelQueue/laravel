@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace BabelQueue\Tests\Integration;
 
+use BabelQueue\Consumer\BabelQueueDispatcher;
+use BabelQueue\Consumer\DeadLetterPublisher;
 use BabelQueue\Queue\BabelQueueRedisQueue;
 use BabelQueue\Queue\Jobs\BabelQueueJob;
 use BabelQueue\Tests\Support\ConformanceResults;
@@ -15,7 +17,7 @@ use Illuminate\Support\Carbon;
 /**
  * The behavioural `redis_layout` conformance blocks (zset layout, broker-bindings.md section 1.1 / 1.6,
  * ADR-0033) executed against a real Redis through the real queue class: `migrate`, `reserve`,
- * `pcall_poison` and `release`. The `delayed_score` block and the pure `redis_delay` section run in
+ * `pcall_poison`, `release` and `dlq_key` (the default DLQ key of a dead-letter, ADR-0043). The `delayed_score` block and the pure `redis_delay` section run in
  * `Feature/AdapterConformanceTest` (no Redis needed).
  *
  * Runner contract (manifest `redis_layout`): when `BQ_REQUIRE_REDIS` is set and Redis is unreachable the
@@ -23,12 +25,12 @@ use Illuminate\Support\Carbon;
  */
 final class RedisLayoutConformanceTest extends TestCase
 {
-    private const LIVE_SUBS = ['migrate', 'reserve', 'pcall_poison', 'release'];
+    private const LIVE_SUBS = ['migrate', 'reserve', 'pcall_poison', 'release', 'dlq_key'];
 
     /** Legacy `:processing` layout blocks: Laravel's Redis layout is the zset one only (ADR-0033). */
     private const LEGACY_SUBS = [
         'processing_sweep', 'processing_token', 'late_ack', 'identical_copies', 'retry_after_null',
-        'lrem_count', 'malformed_member', 'orphan', 'legacy_release_gate', 'legacy_dlq_gate',
+        'lrem_count', 'malformed_member', 'orphan', 'legacy_release_gate', 'legacy_dlq_gate', 'legacy_dlq_key',
     ];
 
     /** @param \Illuminate\Foundation\Application $app */
@@ -106,7 +108,10 @@ final class RedisLayoutConformanceTest extends TestCase
     {
         $queueName = (string) $case->queue;
         $base = 'queues:' . $queueName;
-        $keys = [$base, $base . ':delayed', $base . ':reserved', $base . ':notify'];
+        $keys = [
+            $base, $base . ':delayed', $base . ':reserved', $base . ':notify',
+            $base . '.dlq', $base . '.dlq:notify', $queueName . '.dlq',
+        ];
 
         $retryAfter = property_exists($case, 'retry_after') ? ($case->retry_after === null ? null : (int) $case->retry_after) : 90;
         $batch = property_exists($case, 'migration_batch_size') ? (int) $case->migration_batch_size : -1;
@@ -115,6 +120,22 @@ final class RedisLayoutConformanceTest extends TestCase
         $queue = new BabelQueueRedisQueue($factory, $queueName, 'bqtest', $retryAfter, null, false, $batch);
         $queue->setContainer($this->app);
         $queue->setConnectionName('babelqueue-redis');
+
+        // The `dead_letter` op drives the package's real DLQ path with its DEFAULT naming: the publisher
+        // gets no `queue`/`connection`/`suffix`, so it writes `<queue>.dlq` on the message's own connection.
+        $this->app['config']->set('queue.connections.babelqueue-redis', [
+            'driver' => 'babelqueue-redis',
+            'connection' => 'bqtest',
+            'queue' => $queueName,
+            'retry_after' => $retryAfter ?? 90,
+        ]);
+        $this->app->instance(BabelQueueDispatcher::class, new BabelQueueDispatcher(
+            $this->app,
+            [],
+            'fail',
+            0,
+            new DeadLetterPublisher($this->app['queue'], ['enabled' => true]),
+        ));
 
         $this->clear($connection, $keys);
 
@@ -157,6 +178,18 @@ final class RedisLayoutConformanceTest extends TestCase
                         $job = $reservations[(string) $step->reservation] ?? null;
                         self::assertNotNull($job, 'release of an unknown reservation');
                         $job->release($step->delay);
+                        break;
+                    case 'dead_letter':
+                        $job = $reservations[(string) $step->reservation] ?? null;
+                        self::assertNotNull($job, 'dead-letter of an unknown reservation');
+                        if ($step->reason === 'poison') {
+                            // The worker's poison route (ADR-0035): the raw body goes to the DLQ, then the reservation is acked.
+                            self::assertTrue($job->isPoison(), 'a poison dead-letter needs a poison reservation');
+                            self::assertTrue($this->app->make(BabelQueueDispatcher::class)->quarantinePoison($job));
+                        } else {
+                            // An exhausted message: the job's own fail() writes the DLQ record, then deletes the reservation.
+                            $job->fail(null);
+                        }
                         break;
                     default:
                         self::fail('unknown op ' . $step->op);
@@ -244,6 +277,23 @@ final class RedisLayoutConformanceTest extends TestCase
         if (property_exists($expect, 'notify')) {
             $length = $connection->eval("return redis.call('llen', KEYS[1])", 1, $base . ':notify');
             self::assertSame((int) $expect->notify, (int) $length, 'notify tokens');
+        }
+
+        $length = static fn (string $key): int => (int) $connection->eval("return redis.call('llen', KEYS[1])", 1, $key);
+
+        // The default DLQ (ADR-0043): the zset layout writes `<queue>.dlq` as an ordinary queue (prefixed list
+        // plus one notify token); the bare `<queue>.dlq` of the legacy layout must stay empty.
+        if (property_exists($expect, 'ready_count')) {
+            self::assertSame((int) $expect->ready_count, $length($base), 'ready count');
+        }
+        if (property_exists($expect, 'dlq_count')) {
+            self::assertSame((int) $expect->dlq_count, $length($base . '.dlq'), 'DLQ list');
+        }
+        if (property_exists($expect, 'dlq_notify_count')) {
+            self::assertSame((int) $expect->dlq_notify_count, $length($base . '.dlq:notify'), 'DLQ notify tokens');
+        }
+        if (property_exists($expect, 'other_layout_dlq_count')) {
+            self::assertSame((int) $expect->other_layout_dlq_count, $length(substr($base, strlen('queues:')) . '.dlq'), 'bare DLQ list');
         }
 
         foreach (['delayed', 'reserved'] as $set) {
