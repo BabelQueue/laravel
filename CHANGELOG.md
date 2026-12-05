@@ -9,6 +9,23 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+### Fixed
+- **A failed BabelQueue message is recorded in `failed_jobs` with the default `database-uuids` failer.** Laravel 11/12's
+  default `queue.failed.driver` reads the row's `uuid` from the payload's top-level `uuid`, which a BabelQueue envelope never
+  carries (the wire envelope is frozen), so with the DLQ disabled a versionless or `schema_version: 2` body, or a valid job
+  whose handler throws, raised `Undefined array key "uuid"` after the job was deleted and the message was lost. The service
+  provider now swaps that failer for a subclass that derives the `uuid` on the failer path only: `meta.id` when it is a valid
+  UUID no row uses yet, else a new UUID. The `payload` column keeps the original body and nothing is added to the envelope or
+  the queue; a standard Laravel job payload and the `database`, `file`, `dynamodb` and `null` failers are untouched. Only the
+  stock `DatabaseUuidFailedJobProvider` class itself is swapped: an application's own subclass is left alone. A rare
+  concurrent duplicate `meta.id` (unique violation on insert) is retried once under a fresh uuid instead of losing the row.
+- **`queue:retry` puts a failed BabelQueue message back byte for byte.** Laravel's command re-encodes the stored payload
+  with `json_decode`/`json_encode`, which turned an empty `data` object into `[]` (and `{"opts":{}}` into `{"opts":[]}`,
+  and a non-JSON poison body into `null`), a different envelope that other SDKs reject or mistype (`empty-data`, GR-3).
+  For a failed job that came from a `babelqueue-*` connection the command (`BabelQueue\Console\BabelQueueRetryCommand`,
+  registered over the stock `RetryCommand` only when the application has not replaced it) now pushes the stored body back
+  untouched except that a numeric top-level `attempts` is reset to 0. Standard Laravel jobs keep Laravel's own retry.
+
 ## [1.11.1] - 2026-12-05
 
 Aligns the Redis consumer with `error-handling.md` section 7 and `message-envelope.md` section 8 rule 2 (conformance
