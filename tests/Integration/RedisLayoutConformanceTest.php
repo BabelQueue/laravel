@@ -174,9 +174,12 @@ final class RedisLayoutConformanceTest extends TestCase
 
     /**
      * `empty` for no job, `poison` when the reserve script handed the raw element over untouched (a decodable
-     * envelope is reserved as the re-encoded member with `attempts` incremented, so it never equals the raw body),
-     * `delivered` otherwise. The outcome comes from what the Lua actually did; the SDK's own poison test
-     * ({@see BabelQueueJob::isPoison()}) must agree with it, so a divergence between the two fails here.
+     * envelope is reserved as the re-encoded member with `attempts` incremented, so it never equals the raw body)
+     * or when the body fails the version gate (conformance 1.12.0, error-handling.md section 7: `meta.schema_version`
+     * missing, `null` or not `1`; the script decodes and re-encodes such a body, so the Lua alone does not tell),
+     * `delivered` otherwise. The outcome is derived here from the Lua result and from the decoded body, not from
+     * the SDK; the SDK's own poison test ({@see BabelQueueJob::isPoison()}) must agree with it, so a divergence
+     * between the two fails here.
      */
     private function outcomeOf(?BabelQueueJob $job): string
     {
@@ -184,11 +187,22 @@ final class RedisLayoutConformanceTest extends TestCase
             return 'empty';
         }
 
-        $outcome = $job->getReservedJob() === $job->getRawBody() ? 'poison' : 'delivered';
+        $poison = $job->getReservedJob() === $job->getRawBody() || ! $this->hasSupportedVersion($job->getRawBody());
+        $outcome = $poison ? 'poison' : 'delivered';
 
-        self::assertSame($outcome === 'poison', $job->isPoison(), 'BabelQueueJob::isPoison() disagrees with the reserve script');
+        self::assertSame($poison, $job->isPoison(), 'BabelQueueJob::isPoison() disagrees with the reserve outcome');
 
         return $outcome;
+    }
+
+    /** The version gate, read straight off the raw body: `meta.schema_version` must be the integer 1. */
+    private function hasSupportedVersion(string $body): bool
+    {
+        $decoded = json_decode($body);
+
+        return $decoded instanceof \stdClass
+            && ($decoded->meta ?? null) instanceof \stdClass
+            && ($decoded->meta->schema_version ?? null) === 1;
     }
 
     /** @param list<string> $keys */

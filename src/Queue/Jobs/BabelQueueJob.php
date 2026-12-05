@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace BabelQueue\Queue\Jobs;
 
+use BabelQueue\Codec\EnvelopeCodec;
 use BabelQueue\Consumer\BabelQueueDispatcher;
 use BabelQueue\Consumer\DeadLetterWriteFailed;
 use BabelQueue\Contracts\PolyglotMessage;
@@ -56,12 +57,30 @@ class BabelQueueJob extends RedisJob implements PolyglotMessage
      * bytes through unvalidated, so the script reserves such an envelope as a re-encoded member and the
      * identity signal above misses it. A raw body or a reserved member that is not valid UTF-8 is always poison,
      * so it is never handed to a handler, never released and never written back with its bytes altered.
+     *
+     * A second exception is the version gate (error-handling.md section 7, message-envelope.md section 8 rule 2):
+     * a body whose `meta.schema_version` is not the one version this SDK understands (an explicit other value, a
+     * `meta` without it, a `null` one, or no `meta` at all) is poison even though the reserve script decodes and
+     * re-encodes it. Without this it would reach {@see BabelQueueDispatcher::dispatch()}, which only version-gates
+     * a routable URN and would otherwise retry such a body through the worker. An identity-less body is left to
+     * its own rule (ADR-0036 decision 4, see {@see fire()}): the codec decodes it to an empty envelope, so the
+     * version check would otherwise swallow it for the DLQ-disabled case, where nothing changes.
      */
     public function isPoison(): bool
     {
         return $this->getReservedJob() === $this->getRawBody()
             || preg_match('//u', $this->getRawBody()) !== 1
-            || preg_match('//u', $this->getReservedJob()) !== 1;
+            || preg_match('//u', $this->getReservedJob()) !== 1
+            || ($this->hasIdentity() && ! $this->hasSupportedSchemaVersion());
+    }
+
+    /**
+     * Whether `meta.schema_version` is present and equals the one version this SDK understands. An absent or
+     * `null` version is unsupported, exactly as in {@see BabelQueueDispatcher} and the php-sdk core.
+     */
+    public function hasSupportedSchemaVersion(): bool
+    {
+        return ($this->getMeta()['schema_version'] ?? null) === EnvelopeCodec::SCHEMA_VERSION;
     }
 
     /**
