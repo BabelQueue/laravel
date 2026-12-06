@@ -265,10 +265,15 @@ final class BabelQueueDispatcher
                 return;
 
             case 'dead_letter':
-                // Quarantine the unroutable message on the DLQ, then ack it. If
-                // DLQ is disabled the publish is a no-op and this degrades to a
-                // silent delete.
-                $this->deadLetter()?->publish($message, 'unknown_urn');
+                // Quarantine the unroutable message on the DLQ, then ack it. With the DLQ disabled nothing
+                // is written (ADR-0044 decision 7): the message is deleted as a terminal drop, never silently
+                // (`DeadLetterPublisher::publish()` writes the warning when it is the disabled publisher).
+                $deadLetter = $this->deadLetter();
+                if ($deadLetter === null) {
+                    TerminalDropLog::record($message, TerminalDropLog::DEAD_LETTER_DISABLED, $this->dropDetail($urn), $this->container);
+                } else {
+                    $deadLetter->publish($message, 'unknown_urn');
+                }
                 $message->delete();
 
                 return;
@@ -280,6 +285,11 @@ final class BabelQueueDispatcher
                     $urn === '' ? '(empty)' : $urn,
                 ));
         }
+    }
+
+    private function dropDetail(string $urn): string
+    {
+        return sprintf('no handler is mapped for URN [%s], on_unknown_urn is dead_letter and the dead-letter queue is disabled', $urn === '' ? '(empty)' : $urn);
     }
 
     /**

@@ -17,7 +17,7 @@ use Illuminate\Support\Carbon;
 /**
  * The behavioural `redis_layout` conformance blocks (zset layout, broker-bindings.md section 1.1 / 1.6,
  * ADR-0033) executed against a real Redis through the real queue class: `migrate`, `reserve`,
- * `pcall_poison`, `release` and `dlq_key` (the default DLQ key of a dead-letter, ADR-0043). The `delayed_score` block and the pure `redis_delay` section run in
+ * `pcall_poison`, `release`, `dlq_key` (the default DLQ key of a dead-letter, ADR-0043) and `dlq_disabled` (the DLQ-off terminal drop, ADR-0044; conformance 1.13.0). The `delayed_score` block and the pure `redis_delay` section run in
  * `Feature/AdapterConformanceTest` (no Redis needed).
  *
  * Runner contract (manifest `redis_layout`): when `BQ_REQUIRE_REDIS` is set and Redis is unreachable the
@@ -25,12 +25,12 @@ use Illuminate\Support\Carbon;
  */
 final class RedisLayoutConformanceTest extends TestCase
 {
-    private const LIVE_SUBS = ['migrate', 'reserve', 'pcall_poison', 'release', 'dlq_key'];
+    private const LIVE_SUBS = ['migrate', 'reserve', 'pcall_poison', 'release', 'dlq_key', 'dlq_disabled'];
 
     /** Legacy `:processing` layout blocks: Laravel's Redis layout is the zset one only (ADR-0033). */
     private const LEGACY_SUBS = [
         'processing_sweep', 'processing_token', 'late_ack', 'identical_copies', 'retry_after_null',
-        'lrem_count', 'malformed_member', 'orphan', 'legacy_release_gate', 'legacy_dlq_gate', 'legacy_dlq_key',
+        'lrem_count', 'malformed_member', 'orphan', 'legacy_release_gate', 'legacy_dlq_gate', 'legacy_dlq_key', 'legacy_dlq_disabled',
     ];
 
     /** @param \Illuminate\Foundation\Application $app */
@@ -108,6 +108,16 @@ final class RedisLayoutConformanceTest extends TestCase
     {
         $queueName = (string) $case->queue;
         $base = 'queues:' . $queueName;
+
+        // `dlq_disabled` (ADR-0044): with the BabelQueue DLQ disabled Laravel fails an exhausted job and an unknown
+        // URN under `fail` into `failed_jobs` (the Laravel exception, ADR-0037 decision 4), which is not a terminal
+        // drop, so those rows are skipped; the `dead_letter` strategy row is the terminal drop and runs.
+        foreach ($case->steps as $step) {
+            if ($step->op === 'terminal' && ($step->trigger === 'handler_fails' || ($step->on_unknown_urn ?? null) === 'fail')) {
+                ConformanceResults::skipCase('ADR-0037 decision 4 and ADR-0044: with the BabelQueue DLQ disabled an exhausted job and an unknown URN under `fail` go to failed_jobs (the Laravel exception), not to a terminal drop');
+            }
+        }
+
         $keys = [
             $base, $base . ':delayed', $base . ':reserved', $base . ':notify',
             $base . '.dlq', $base . '.dlq:notify', $queueName . '.dlq',
@@ -191,6 +201,14 @@ final class RedisLayoutConformanceTest extends TestCase
                             $job->fail(null);
                         }
                         break;
+                    case 'terminal':
+                        $job = $reservations[(string) $step->reservation] ?? null;
+                        self::assertNotNull($job, 'terminal step on an unknown reservation');
+                        self::assertFalse($step->dead_letter, 'a terminal step runs with dead-lettering off');
+                        self::assertSame('unknown_urn', $step->trigger);
+                        $logged = $this->terminalDrop($job, (string) $step->on_unknown_urn);
+                        $this->assertLogged($logged, $expect->logged ?? null, $job);
+                        break;
                     default:
                         self::fail('unknown op ' . $step->op);
                 }
@@ -203,6 +221,54 @@ final class RedisLayoutConformanceTest extends TestCase
             Carbon::setTestNow();
             $this->clear($connection, $keys);
         }
+    }
+
+    /**
+     * Run the real consume path of a reserved job whose URN has no handler, with the DLQ disabled and the given
+     * `on_unknown_urn` strategy, and capture the warnings logged meanwhile.
+     *
+     * @return list<array{0: string, 1: array<string, mixed>}> text and context of each warning
+     */
+    private function terminalDrop(BabelQueueJob $job, string $strategy): array
+    {
+        $records = [];
+        $logger = \Mockery::mock(\Psr\Log\LoggerInterface::class);
+        $logger->shouldReceive('warning')->andReturnUsing(function (string $text, array $context = []) use (&$records): void {
+            $records[] = [$text, $context];
+        });
+        $this->app->instance('log', $logger);
+
+        $this->app->instance(BabelQueueDispatcher::class, new BabelQueueDispatcher(
+            $this->app,
+            [],
+            $strategy,
+            0,
+            new DeadLetterPublisher($this->app['queue'], ['enabled' => false]),
+        ));
+
+        $job->fire();
+
+        return $records;
+    }
+
+    /**
+     * `expect.logged` (conformance 1.13.0): exactly one warning, whose `reason` is the expected one (a context
+     * field or the `reason=<value>` substring) and which names the body's `meta.id`, `trace_id` and the queue.
+     *
+     * @param  list<array{0: string, 1: array<string, mixed>}>  $records
+     */
+    private function assertLogged(array $records, ?\stdClass $logged, BabelQueueJob $job): void
+    {
+        self::assertNotNull($logged, 'a terminal step expects a logged warning');
+        self::assertCount(1, $records, 'exactly one warning per terminal drop');
+        [$text, $context] = $records[0];
+        $body = json_decode($job->getRawBody(), true, 512, JSON_THROW_ON_ERROR);
+
+        self::assertSame($logged->reason, $context['reason'] ?? null, 'reason field');
+        self::assertStringContainsString('reason=' . $logged->reason, $text);
+        self::assertStringContainsString((string) $body['meta']['id'], $text, 'meta.id');
+        self::assertStringContainsString((string) $body['trace_id'], $text, 'trace_id');
+        self::assertStringContainsString((string) $job->getQueue(), $text, 'queue');
     }
 
     /**

@@ -44,7 +44,13 @@ final class DeadLetterPublisher
 
     /**
      * Publish a copy of the message onto the dead-letter queue, annotated with a
-     * "dead_letter" block. No-op when DLQ is disabled.
+     * "dead_letter" block. Writes nothing when DLQ is disabled.
+     *
+     * With the DLQ disabled a `failed` message is not lost: the worker records it in `failed_jobs` (the Laravel
+     * exception, ADR-0037 decision 4), so that call stays silent. An `unknown_urn` message handed to a disabled
+     * publisher is one its caller is about to delete (the `dead_letter` strategy), so the call writes the ADR-0044
+     * terminal-drop warning (`reason: dead_letter_disabled`) instead of being a silent no-op. A `poison` message gets
+     * the same record only from an outside caller: this package's own poison callers check `enabled()` first.
      *
      * @param  string  $reason  Machine-readable cause: failed | unknown_urn | poison.
      *
@@ -53,6 +59,14 @@ final class DeadLetterPublisher
     public function publish(PolyglotMessage $message, string $reason, ?Throwable $e = null): void
     {
         if (! $this->enabled()) {
+            if ($reason !== 'failed') {
+                TerminalDropLog::record(
+                    $message,
+                    TerminalDropLog::DEAD_LETTER_DISABLED,
+                    sprintf('a %s message was to be dead-lettered but the dead-letter queue is disabled', $reason),
+                );
+            }
+
             return;
         }
 
