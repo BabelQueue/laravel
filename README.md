@@ -218,6 +218,13 @@ messages are republished to the DLQ as the **same** envelope plus an additive
 `dead_letter` block (`reason`, `error`, `failed_at`, `original_queue`,
 `attempts`, `lang`). Because the DLQ is an ordinary queue, any SDK can triage it.
 
+**With the DLQ disabled** (ADR-0044) an exhausted job and an unknown URN under `fail` go to `failed_jobs`, as before
+(Laravel's own mechanism owns the terminal decision). `on_unknown_urn => 'dead_letter'` never writes a record while the
+DLQ is off: the message is deleted as a **terminal drop** and one warning is logged through the application logger
+(`error_log` when none is bound): `BabelQueue: terminal drop, reason=dead_letter_disabled meta_id=... trace_id=...
+queue=... attempts=...` (the same five fields are the log context). The body is never logged. An explicit
+`on_unknown_urn => 'delete'` stays silent: it is the operator's choice.
+
 ### Idempotent consumption (opt-in)
 
 Brokers deliver **at least once**: a redelivery after a missed ack — or a

@@ -280,6 +280,79 @@ final class BabelQueueDispatcherTest extends TestCase
         $this->assertTrue($message->isDeleted());
     }
 
+    /**
+     * @return array<string, array{0: bool}>
+     */
+    public static function disabledDeadLetterSetups(): array
+    {
+        return ['a disabled publisher' => [true], 'no publisher bound at all' => [false]];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('disabledDeadLetterSetups')]
+    public function test_unknown_urn_dead_letter_strategy_with_the_dlq_disabled_deletes_with_one_terminal_drop_warning(bool $withPublisher): void
+    {
+        $records = [];
+        $logger = Mockery::mock(\Psr\Log\LoggerInterface::class);
+        $logger->shouldReceive('warning')->andReturnUsing(function (string $text, array $context) use (&$records): void {
+            $records[] = [$text, $context];
+        });
+        $this->app->instance('log', $logger);
+
+        $factory = Mockery::mock(QueueFactory::class);
+        $factory->shouldNotReceive('connection'); // nothing is ever written to a DLQ while it is off
+        $publisher = $withPublisher ? new DeadLetterPublisher($factory, ['enabled' => false]) : null;
+
+        $message = $this->message('{"job":"urn:unknown","trace_id":"t-7","data":{"order_id":9},"meta":{"schema_version":1,"id":"m-7"}}');
+
+        (new BabelQueueDispatcher($this->app, [], 'dead_letter', 0, $publisher))->dispatch($message);
+
+        $this->assertTrue($message->isDeleted());
+        $this->assertCount(1, $records, 'exactly one warning per terminal drop');
+        [$text, $context] = $records[0];
+        $this->assertStringContainsString('reason=dead_letter_disabled meta_id=m-7 trace_id=t-7 queue= attempts=1', $text);
+        $this->assertSame(
+            ['reason' => 'dead_letter_disabled', 'meta_id' => 'm-7', 'trace_id' => 't-7', 'queue' => '', 'attempts' => '1'],
+            $context,
+        );
+        $this->assertStringNotContainsString('order_id', $text, 'the body is never logged');
+    }
+
+    public function test_a_failed_message_with_the_dlq_disabled_is_not_a_terminal_drop_and_stays_silent(): void
+    {
+        $logger = Mockery::mock(\Psr\Log\LoggerInterface::class);
+        $logger->shouldNotReceive('warning');
+        $this->app->instance('log', $logger);
+
+        $factory = Mockery::mock(QueueFactory::class);
+        $factory->shouldNotReceive('connection');
+
+        // The worker records it in failed_jobs (the Laravel exception, ADR-0037 decision 4 / ADR-0044 decision 7).
+        (new BabelQueueDispatcher($this->app, [], 'fail', 0, new DeadLetterPublisher($factory, ['enabled' => false])))
+            ->fail($this->message('{"job":"urn:babel:orders:created","data":{},"meta":{"schema_version":1}}'), new RuntimeException('boom'));
+
+        $this->addToAssertionCount(1);
+    }
+
+    public function test_the_log_falls_back_to_error_log_when_no_logger_is_bound(): void
+    {
+        $this->app->forgetInstance('log');
+        unset($this->app['log']);
+        $file = tempnam(sys_get_temp_dir(), 'bq-log');
+        $previous = ini_set('error_log', (string) $file);
+
+        try {
+            (new BabelQueueDispatcher($this->app, [], 'dead_letter'))
+                ->dispatch($this->message('{"job":"urn:unknown","trace_id":"t-8\\nFORGED","data":{},"meta":{"schema_version":1,"id":"m-8"}}'));
+        } finally {
+            ini_set('error_log', (string) $previous);
+        }
+
+        $log = (string) file_get_contents((string) $file);
+        unlink((string) $file);
+        $this->assertSame(1, substr_count($log, 'terminal drop'));
+        $this->assertStringContainsString('reason=dead_letter_disabled meta_id=m-8 trace_id=t-8 FORGED', $log);
+    }
+
     private const UNSUPPORTED_VERSION_BODY = '{"job":"urn:babel:orders:created","data":{},"meta":{"schema_version":2}}';
 
     public function test_unsupported_schema_version_is_rejected_by_default_and_never_handled(): void

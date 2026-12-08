@@ -9,6 +9,30 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+## [1.12.0] - 2026-12-05
+
+Implements ADR-0044 (DLQ-disabled fate) for the Laravel adapter and vendors conformance 1.13.0. Nothing on the wire
+changes and the envelope stays at `schema_version: 1`. The `failed_jobs` behaviour is unchanged: with the BabelQueue DLQ
+disabled an exhausted job and an unknown URN under `fail` still go to `failed_jobs` (the Laravel exception, ADR-0037
+decision 4); the standard Laravel job path is untouched.
+
+### Changed
+- **`on_unknown_urn: dead_letter` with the DLQ disabled is a logged terminal drop.** It used to delete the message
+  silently (the `DeadLetterPublisher` no-op). Now exactly one warning is written through the application logger
+  (`error_log` when no logger is bound): `BabelQueue: terminal drop, reason=dead_letter_disabled meta_id=... trace_id=...
+  queue=... attempts=...`, with the same five fields as the log context. The message is still deleted and still never
+  written to a DLQ. `DeadLetterPublisher::publish()` on a disabled publisher logs the same record for an `unknown_urn` or
+  `poison` message instead of returning silently; a `failed` message stays silent there (it is recorded in `failed_jobs`).
+  An explicit `on_unknown_urn: delete` is unchanged and silent.
+- Vendored conformance suite `tests/conformance` and the CI / release pin (`BQ_CONFORMANCE_VERSION`) moved from 1.12.0 to
+  1.13.0. The `redis_layout.dlq_disabled` block runs against live Redis: its `dead_letter`-strategy row passes, its
+  `handler_fails` and `fail` rows are reported as `skip` (ADR-0037 decision 4 and ADR-0044: `failed_jobs` is the terminal
+  path); `legacy_dlq_disabled` is omitted with the other legacy blocks (ADR-0033).
+
+### Added
+- `BabelQueue\Consumer\TerminalDropLog`: the ADR-0044 warning record (`dead_letter_disabled`, the only reason this adapter
+  produces), with control characters stripped and a UTF-8-safe length cap on every value taken from the body.
+
 ### Fixed
 - **A failed BabelQueue message is recorded in `failed_jobs` with the default `database-uuids` failer.** Laravel 11/12's
   default `queue.failed.driver` reads the row's `uuid` from the payload's top-level `uuid`, which a BabelQueue envelope never

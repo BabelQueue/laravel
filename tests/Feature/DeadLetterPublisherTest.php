@@ -34,6 +34,53 @@ final class DeadLetterPublisherTest extends TestCase
         $this->assertFalse($dlq->enabled());
     }
 
+    public function test_a_disabled_publisher_logs_the_silent_noop_of_an_unknown_urn_or_poison_message(): void
+    {
+        $factory = Mockery::mock(QueueFactory::class);
+        $factory->shouldNotReceive('connection');
+        $dlq = new DeadLetterPublisher($factory, ['enabled' => false]);
+
+        $records = [];
+        $logger = Mockery::mock(\Psr\Log\LoggerInterface::class);
+        $logger->shouldReceive('warning')->andReturnUsing(function (string $text, array $context) use (&$records): void {
+            $records[] = $context;
+        });
+        $this->app->instance('log', $logger);
+
+        $body = '{"job":"urn:babel:orders:created","trace_id":"t1","data":{},"meta":{"id":"m1"},"attempts":3}';
+        $dlq->publish($this->message('orders', 'bq-redis', $body), 'unknown_urn');
+        $dlq->publish($this->message('orders', 'bq-redis', $body), 'poison');
+        $dlq->publish($this->message('orders', 'bq-redis', $body), 'failed'); // failed_jobs keeps it: silent
+
+        $this->assertCount(2, $records);
+        $this->assertSame('dead_letter_disabled', $records[0]['reason']);
+        $this->assertSame(['m1', 't1', 'orders'], [$records[1]['meta_id'], $records[1]['trace_id'], $records[1]['queue']]);
+    }
+
+    public function test_a_long_multibyte_field_of_the_terminal_drop_record_stays_valid_utf8(): void
+    {
+        $factory = Mockery::mock(QueueFactory::class);
+        $factory->shouldNotReceive('connection');
+
+        $records = [];
+        $logger = Mockery::mock(\Psr\Log\LoggerInterface::class);
+        $logger->shouldReceive('warning')->andReturnUsing(function (string $text, array $context) use (&$records): void {
+            $records[] = [$text, $context];
+        });
+        $this->app->instance('log', $logger);
+
+        // 255 ASCII bytes then a two-byte character: a byte cut at 256 would leave half of it (and break JSON log formatters).
+        $id = str_repeat('a', 255) . 'é';
+        $body = json_encode(['job' => 'urn:babel:orders:created', 'trace_id' => 't1', 'data' => new \stdClass(), 'meta' => ['id' => $id], 'attempts' => 0], JSON_UNESCAPED_UNICODE);
+
+        (new DeadLetterPublisher($factory, ['enabled' => false]))->publish($this->message('orders', 'bq-redis', (string) $body), 'unknown_urn');
+
+        $this->assertCount(1, $records);
+        $this->assertSame(1, preg_match('//u', $records[0][0]), 'the text is valid UTF-8');
+        $this->assertSame(str_repeat('a', 255), $records[0][1]['meta_id']);
+        $this->assertNotFalse(json_encode($records[0][1]), 'the context survives a JSON formatter');
+    }
+
     public function test_enabled_dlq_publishes_the_annotated_envelope(): void
     {
         $captured = null;
