@@ -17,7 +17,7 @@ use Illuminate\Support\Carbon;
 /**
  * The behavioural `redis_layout` conformance blocks (zset layout, broker-bindings.md section 1.1 / 1.6,
  * ADR-0033) executed against a real Redis through the real queue class: `migrate`, `reserve`,
- * `pcall_poison`, `release`, `dlq_key` (the default DLQ key of a dead-letter, ADR-0043) and `dlq_disabled` (the DLQ-off terminal drop, ADR-0044; conformance 1.13.0). The `delayed_score` block and the pure `redis_delay` section run in
+ * `pcall_poison`, `release`, `dlq_key` (the default DLQ key of a dead-letter, ADR-0043) and `dlq_disabled` (the DLQ-off terminal drop, ADR-0044; conformance 1.13.0). Since 1.14.0 every `pcall_poison` case also expects `notify: 0` (the poison pop consumes its wake-up token); the legacy-only `legacy_retry_delay` block is skipped (ADR-0033). The `delayed_score` block and the pure `redis_delay` section run in
  * `Feature/AdapterConformanceTest` (no Redis needed).
  *
  * Runner contract (manifest `redis_layout`): when `BQ_REQUIRE_REDIS` is set and Redis is unreachable the
@@ -30,7 +30,7 @@ final class RedisLayoutConformanceTest extends TestCase
     /** Legacy `:processing` layout blocks: Laravel's Redis layout is the zset one only (ADR-0033). */
     private const LEGACY_SUBS = [
         'processing_sweep', 'processing_token', 'late_ack', 'identical_copies', 'retry_after_null',
-        'lrem_count', 'malformed_member', 'orphan', 'legacy_release_gate', 'legacy_dlq_gate', 'legacy_dlq_key', 'legacy_dlq_disabled',
+        'lrem_count', 'malformed_member', 'orphan', 'legacy_release_gate', 'legacy_dlq_gate', 'legacy_dlq_key', 'legacy_dlq_disabled', 'legacy_retry_delay',
     ];
 
     /** @param \Illuminate\Foundation\Application $app */
