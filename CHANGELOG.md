@@ -35,8 +35,7 @@ MINOR: Laravel 13 support. The wire format does not change; the envelope stays a
 - Vendored conformance suite `tests/conformance` and the CI / release pin (`BQ_CONFORMANCE_VERSION`) moved from 1.13.0 to
   1.14.0. No behaviour change: the 14 `redis_layout.pcall_poison` cases now also expect `notify: 0` (the poison pop
   consumes its wake-up token) and pass against live Redis with the existing reserve script. The legacy-only
-  `redis_layout.legacy_retry_delay` block is reported as `skip` with the other legacy blocks (ADR-0033). The
-  `Conformance suite in sync` check stays red until the 1.14.0 release exists.
+  `redis_layout.legacy_retry_delay` block is reported as `skip` with the other legacy blocks (ADR-0033).
 
 ## [1.12.0] - 2026-12-05
 
