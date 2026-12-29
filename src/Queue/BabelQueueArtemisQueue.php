@@ -77,6 +77,46 @@ class BabelQueueArtemisQueue extends Queue implements QueueContract
     }
 
     /**
+     * Always 0, like {@see size()}. The four inspection methods are part of the queue contract since Laravel 13.
+     *
+     * @param  string|null  $queue
+     */
+    public function pendingSize($queue = null): int
+    {
+        return 0;
+    }
+
+    /**
+     * Always 0, like {@see size()}.
+     *
+     * @param  string|null  $queue
+     */
+    public function delayedSize($queue = null): int
+    {
+        return 0;
+    }
+
+    /**
+     * Always 0, like {@see size()}.
+     *
+     * @param  string|null  $queue
+     */
+    public function reservedSize($queue = null): int
+    {
+        return 0;
+    }
+
+    /**
+     * Always null: STOMP cannot peek at the oldest message without consuming it.
+     *
+     * @param  string|null  $queue
+     */
+    public function creationTimeOfOldestPendingJob($queue = null): ?int
+    {
+        return null;
+    }
+
+    /**
      * Push a new job onto the queue.
      *
      * @param  \BabelQueue\Contracts\ShouldQueuePolyglot|object|string  $job

@@ -15,8 +15,11 @@ use Illuminate\Support\Arr;
  *
  * It mirrors {@see SqsConnector::connect()} (credential resolution, prefix/suffix,
  * after_commit) but hands back a {@see BabelQueueSqsQueue} instead of the stock
- * SqsQueue. The client construction and configuration are thus identical to
- * Laravel's native `sqs` driver — only the produced/consumed payload changes.
+ * SqsQueue.
+ *
+ * Two settings of Laravel 13's native `sqs` driver are not supported and are ignored:
+ * `credential_cache`, and `overflow`, which would replace the envelope body with a
+ * pointer into a PHP cache that no other SDK can read.
  */
 class BabelQueueSqsConnector extends SqsConnector
 {

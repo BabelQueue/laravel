@@ -11,7 +11,7 @@ use Illuminate\Queue\Connectors\RedisConnector;
 /**
  * Connector for the "babelqueue-redis" queue driver.
  *
- * It mirrors {@see RedisConnector::connect()} verbatim (Laravel 11/12 arg
+ * It mirrors {@see RedisConnector::connect()} verbatim (Laravel 11/12/13 arg
  * order) but hands back a {@see BabelQueueRedisQueue} instead of the stock
  * RedisQueue. The connection-resolution, retry and blocking semantics are thus
  * identical to Laravel's native Redis driver.

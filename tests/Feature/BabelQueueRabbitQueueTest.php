@@ -149,6 +149,31 @@ final class BabelQueueRabbitQueueTest extends TestCase
         $this->assertSame(5, $this->makeQueue($this->channel(5))->size('orders'));
     }
 
+    public function test_bulk_publishes_polyglot_jobs_as_envelopes(): void
+    {
+        $bodies = [];
+        $channel = $this->channel();
+        $channel->shouldReceive('basic_publish')->twice()->andReturnUsing(function (AMQPMessage $m) use (&$bodies): void {
+            $bodies[] = $m->getBody();
+        });
+
+        $this->makeQueue($channel)->bulk([new RabbitOrderJob(), new RabbitOrderJob()]);
+
+        foreach ($bodies as $body) {
+            $this->assertSame('urn:babel:orders:created', json_decode($body, true)['job'], $body);
+        }
+    }
+
+    public function test_the_laravel_13_inspection_methods_report_only_the_ready_count(): void
+    {
+        $queue = $this->makeQueue($this->channel(5));
+
+        $this->assertSame(5, $queue->pendingSize('orders'));
+        $this->assertSame(0, $queue->delayedSize('orders'));
+        $this->assertSame(0, $queue->reservedSize('orders'));
+        $this->assertNull($queue->creationTimeOfOldestPendingJob('orders'));
+    }
+
     public function test_pop_on_an_empty_queue_returns_null(): void
     {
         $channel = $this->channel();

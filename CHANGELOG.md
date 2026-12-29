@@ -9,6 +9,22 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+### Added
+- Laravel 13 support (13.6+, the first 13.x with the SQS credential resolver the `babelqueue-sqs` connector uses):
+  `illuminate/support` and `illuminate/queue` are now `^11.52|^12.57|^13.6`, and CI runs Testbench 11 next to 9 and 10.
+  The RabbitMQ and Artemis queues implement the inspection methods Laravel 13 added to the queue contract
+  (`pendingSize`, `delayedSize`, `reservedSize`, `creationTimeOfOldestPendingJob`). On Redis Cluster,
+  `babelqueue-redis` keeps the queue name as given (stock Laravel 13 adds a hash tag the other SDKs would not read). A
+  `bulk()` holding polyglot jobs publishes envelopes rather than PHP-serialized payloads, on Redis Cluster and on SQS
+  (where later 13.x releases batch without calling `push()`). Laravel 13's `overflow` and `credential_cache` SQS
+  settings are not supported by `babelqueue-sqs`. No wire-format change.
+
+### Fixed
+- **A delayed polyglot job on `babelqueue-redis` is written as the envelope, not as a PHP-serialized Laravel payload**
+  (`later()`, `laterOn()`, `delay()`, `bulk()` with a delay, `Publisher::later()`), on every supported Laravel version.
+  `later()` now returns `meta.id`, and a PHP worker routes the job by its URN, like one pushed without a delay. Jobs
+  already waiting in `queues:<name>:delayed` keep their old payload.
+
 ### Changed
 - Vendored conformance suite `tests/conformance` and the CI / release pin (`BQ_CONFORMANCE_VERSION`) moved from 1.13.0 to
   1.14.0. No behaviour change: the 14 `redis_layout.pcall_poison` cases now also expect `notify: 0` (the poison pop
