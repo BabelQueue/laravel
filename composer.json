@@ -1,14 +1,23 @@
 {
     "name": "babelqueue/laravel",
-    "description": "Laravel adapter for BabelQueue: a drop-in polyglot queue driver. PHP produces strict JSON envelopes that Go, Python, Java, .NET and Node consumers read without PHP's serialize(). Built on babelqueue/php-sdk.",
+    "description": "BabelQueue: cross-language queue jobs over one strict, versioned JSON envelope, no PHP serialize() — Laravel adapter: a drop-in queue driver.",
     "keywords": [
-        "laravel",
+        "babelqueue",
         "queue",
+        "message-queue",
+        "polyglot",
+        "cross-language",
+        "interoperability",
+        "message-envelope",
+        "json",
+        "messaging",
+        "microservices",
+        "php",
+        "laravel",
         "redis",
         "rabbitmq",
-        "polyglot",
-        "microservices",
-        "json"
+        "amazon-sqs",
+        "activemq-artemis"
     ],
     "type": "library",
     "license": "MIT",
