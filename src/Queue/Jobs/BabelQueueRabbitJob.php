@@ -7,6 +7,7 @@ namespace BabelQueue\Queue\Jobs;
 use BabelQueue\Contracts\PolyglotMessage;
 use BabelQueue\Queue\BabelQueueRabbitQueue;
 use BabelQueue\Queue\Concerns\ParsesPolyglotEnvelope;
+use BabelQueue\Support\AttemptCounter;
 use Illuminate\Container\Container;
 use Illuminate\Queue\Jobs\Job;
 use PhpAmqpLib\Message\AMQPMessage;
@@ -113,10 +114,10 @@ class BabelQueueRabbitJob extends Job implements PolyglotMessage
             $headers = $this->message->get('application_headers')->getNativeData();
 
             if (isset($headers['x-attempts'])) {
-                return (int) $headers['x-attempts'];
+                return AttemptCounter::prior($headers['x-attempts']);
             }
         }
 
-        return (int) ($this->envelope()['attempts'] ?? 0);
+        return AttemptCounter::prior($this->envelope()['attempts'] ?? 0);
     }
 }

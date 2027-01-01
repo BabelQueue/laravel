@@ -21,6 +21,10 @@ message header changes.
   extra run needs a higher `--tries`.
 - A dead-letter copy of an SQS message names its source queue in `dead_letter.original_queue` (`orders`,
   `orders.fifo`) instead of carrying the queue URL. The dead-letter queue's own name and address do not change.
+- An attempts counter at or beyond the integer limit no longer breaks a worker on `babelqueue-redis`,
+  `babelqueue-rabbitmq` and `babelqueue-artemis`: it raised a `TypeError` or a cast warning, or turned into another
+  number, instead of failing the message. Such a counter now reads as the limit (a negative or non-numeric one as 0;
+  a poison body on Redis is still dead-lettered as `poison`), and the dead-letter copy of a body with a number PHP cannot write again (`1e400`) is no longer lost.
 
 ### Changed
 - On `babelqueue-sqs` and `babelqueue-artemis`, `attempts()`, as a handler, `failed()` and your own code see it, now

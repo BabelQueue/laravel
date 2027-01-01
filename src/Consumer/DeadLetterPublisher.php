@@ -11,6 +11,7 @@ use BabelQueue\Queue\BabelQueueSqsQueue;
 use Illuminate\Contracts\Queue\Factory as QueueFactory;
 use Illuminate\Queue\Jobs\SqsJob;
 use Illuminate\Queue\SqsQueue;
+use JsonException;
 use Throwable;
 
 /**
@@ -86,14 +87,7 @@ final class DeadLetterPublisher
         // "data" into an object or refuse a forbidden key.
         $body = $reason === 'poison' || $this->isPoison($rawBody)
             ? PoisonCopy::annotate($rawBody, $reason, $e, $queue, $message->attempts(), EnvelopeCodec::SOURCE_LANG)
-            : EnvelopeCodec::encode(DeadLetter::annotate(
-                EnvelopeCodec::decode($rawBody),
-                $reason,
-                $e,
-                $queue,
-                $message->attempts(),
-                EnvelopeCodec::SOURCE_LANG,
-            ));
+            : $this->annotatedEnvelope($message, $rawBody, $reason, $e, $queue);
 
         $target = null;
 
@@ -161,6 +155,26 @@ final class DeadLetterPublisher
             'MessageGroupId' => BabelQueueSqsQueue::queueName($sourceQueue),
             'MessageDeduplicationId' => BabelQueueSqsQueue::isFifoIdentifier($id) ? $id : hash('sha256', $rawBody),
         ];
+    }
+
+    /**
+     * The readable envelope re-encoded with its `dead_letter` block. A body PHP decodes but cannot encode again (a
+     * number such as `1e400` reads as infinity) gets the block spliced into its own bytes instead ({@see PoisonCopy}).
+     */
+    private function annotatedEnvelope(PolyglotMessage $message, string $rawBody, string $reason, ?Throwable $e, string $queue): string
+    {
+        try {
+            return EnvelopeCodec::encode(DeadLetter::annotate(
+                EnvelopeCodec::decode($rawBody),
+                $reason,
+                $e,
+                $queue,
+                $message->attempts(),
+                EnvelopeCodec::SOURCE_LANG,
+            ));
+        } catch (JsonException) {
+            return PoisonCopy::annotate($rawBody, $reason, $e, $queue, $message->attempts(), EnvelopeCodec::SOURCE_LANG);
+        }
     }
 
     /**

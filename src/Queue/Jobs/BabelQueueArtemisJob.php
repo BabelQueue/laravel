@@ -7,6 +7,7 @@ namespace BabelQueue\Queue\Jobs;
 use BabelQueue\Contracts\PolyglotMessage;
 use BabelQueue\Queue\BabelQueueArtemisQueue;
 use BabelQueue\Queue\Concerns\ParsesPolyglotEnvelope;
+use BabelQueue\Support\AttemptCounter;
 use BabelQueue\Support\SchemaVersionGate;
 use Illuminate\Container\Container;
 use Illuminate\Queue\Jobs\Job;
@@ -143,10 +144,10 @@ class BabelQueueArtemisJob extends Job implements PolyglotMessage
         $attempts = $this->frame['bq_attempts'] ?? null;
 
         if ($attempts !== null && $attempts !== '') {
-            return (int) $attempts;
+            return AttemptCounter::prior($attempts);
         }
 
-        return (int) ($this->envelope()['attempts'] ?? 0);
+        return AttemptCounter::prior($this->envelope()['attempts'] ?? 0);
     }
 
     /**
