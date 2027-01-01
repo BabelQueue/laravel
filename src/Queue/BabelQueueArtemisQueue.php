@@ -7,6 +7,7 @@ namespace BabelQueue\Queue;
 use BabelQueue\Codec\EnvelopeCodec;
 use BabelQueue\Contracts\ShouldQueuePolyglot;
 use BabelQueue\Queue\Jobs\BabelQueueArtemisJob;
+use BabelQueue\Support\AttemptCounter;
 use BabelQueue\Support\EnvelopeBody;
 use BabelQueue\Support\SchemaVersionGate;
 use Closure;
@@ -144,6 +145,9 @@ class BabelQueueArtemisQueue extends Queue implements QueueContract
     /**
      * Push a raw, already-encoded payload onto the queue.
      *
+     * The `bq_attempts` header and the envelope's `attempts` are written equal (broker-bindings.md §7.2, §7.5): an
+     * `attempts` option goes into both, without one the header takes the body's own counter.
+     *
      * @param  string  $payload
      * @param  string|null  $queue
      * @param  array<string, mixed>  $options
@@ -151,10 +155,19 @@ class BabelQueueArtemisQueue extends Queue implements QueueContract
      */
     public function pushRaw($payload, $queue = null, array $options = [])
     {
+        $body = (string) $payload;
+
+        if (isset($options['attempts'])) {
+            $attempts = AttemptCounter::prior($options['attempts']);
+            $body = $this->withAttempts($body, $attempts);
+        } else {
+            $attempts = $this->bodyAttempts($body);
+        }
+
         $this->send(
-            $payload,
+            $body,
             $this->getQueue($queue),
-            ['content-type' => 'application/json', 'bq_attempts' => (string) ((int) ($options['attempts'] ?? 0))],
+            ['content-type' => 'application/json', 'bq_attempts' => (string) $attempts],
             0,
         );
 
@@ -247,7 +260,9 @@ class BabelQueueArtemisQueue extends Queue implements QueueContract
             $headers['correlation-id'] = $traceId;
         }
 
-        $this->send(EnvelopeBody::normalize((string) $frame->body), $queue, $headers, $delaySeconds * 1000);
+        $body = $this->withAttempts(EnvelopeBody::normalize((string) $frame->body), $attempts);
+
+        $this->send($body, $queue, $headers, $delaySeconds * 1000);
     }
 
     /**
@@ -303,6 +318,33 @@ class BabelQueueArtemisQueue extends Queue implements QueueContract
         );
 
         return $id;
+    }
+
+    /**
+     * The envelope with its `attempts` set to $attempts. Any other body is returned as it is: one that does not decode
+     * or has no identity, a poison record, another schema version, a standard Laravel payload (it has no `meta`).
+     */
+    private function withAttempts(string $body, int $attempts): string
+    {
+        $envelope = EnvelopeCodec::decode($body, static function (): void {});
+
+        if (($envelope['meta']['schema_version'] ?? null) !== EnvelopeCodec::SCHEMA_VERSION
+            || ($envelope['dead_letter']['reason'] ?? null) === 'poison') {
+            return $body;
+        }
+
+        return EnvelopeBody::withAttempts($body, $attempts);
+    }
+
+    /**
+     * The body's top-level `attempts` when it is a non-negative integer, else 0.
+     */
+    private function bodyAttempts(string $body): int
+    {
+        $decoded = json_decode($body, true);
+        $attempts = is_array($decoded) ? ($decoded['attempts'] ?? null) : null;
+
+        return is_int($attempts) && $attempts >= 0 ? $attempts : 0;
     }
 
     /**

@@ -89,7 +89,9 @@ final class WorkerTriesTest extends TestCase
         $record = json_decode($this->deadLetters[0], true);
         $this->assertSame($tries, $record['dead_letter']['attempts']);
         $this->assertSame('orders', $record['dead_letter']['original_queue']);
-        $this->assertSame(0, $record['attempts'], 'the envelope counter is not rewritten by the dead-letter copy');
+        // Artemis republishes on release and keeps the envelope counter equal to `bq_attempts` (§7.5); an SQS release
+        // leaves the body alone.
+        $this->assertSame($driver === 'artemis' ? $tries - 1 : 0, $record['attempts']);
     }
 
     /**

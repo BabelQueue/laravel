@@ -11,8 +11,7 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [1.13.2] - 2027-01-01
 
-The wire format does not change; the envelope stays at `schema_version: 1`, and no value written to a queued body or
-message header changes.
+The wire format does not change; the envelope stays at `schema_version: 1`.
 
 ### Fixed
 - **`--tries=N` means N runs on `babelqueue-sqs` and `babelqueue-artemis`.** Their jobs reported 0 attempts on the
@@ -25,6 +24,12 @@ message header changes.
   `babelqueue-rabbitmq` and `babelqueue-artemis`: it raised a `TypeError` or a cast warning, or turned into another
   number, instead of failing the message. Such a counter now reads as the limit (a negative or non-numeric one as 0;
   a poison body on Redis is still dead-lettered as `poison`), and the dead-letter copy of a body with a number PHP cannot write again (`1e400`) is no longer lost.
+- On `babelqueue-artemis` the envelope's `attempts` now agrees with the `bq_attempts` header, as the Artemis binding
+  requires: a released message carried the new count in the header only. **`pushRaw()` differs:** without an `attempts`
+  option the header takes the body's own counter instead of `0`, so a body pushed with `attempts: 2` arrives as
+  already tried twice; with the option, the value is written into the envelope too. **Check a worker that listens on
+  the dead-letter queue:** the copy carries the used count, so that worker needs a `--tries` above it (a copy written
+  after `--tries=3` needs at least 3), or push the copy back with `['attempts' => 0]`.
 
 ### Changed
 - On `babelqueue-sqs` and `babelqueue-artemis`, `attempts()`, as a handler, `failed()` and your own code see it, now

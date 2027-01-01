@@ -11,6 +11,7 @@ use BabelQueue\Queue\Connectors\BabelQueueArtemisConnector;
 use BabelQueue\Queue\Jobs\BabelQueueArtemisJob;
 use BabelQueue\Tests\TestCase;
 use Mockery;
+use PHPUnit\Framework\Attributes\DataProvider;
 use Stomp\Client;
 use Stomp\StatefulStomp;
 use Stomp\Transport\Frame;
@@ -188,7 +189,7 @@ final class BabelQueueArtemisQueueTest extends TestCase
         $this->assertSame((string) PHP_INT_MAX, $captured['bq_attempts']);
     }
 
-    public function test_release_republishes_the_body_without_rewriting_it(): void
+    public function test_release_rewrites_nothing_but_the_attempts_counter(): void
     {
         $body = '{"job":"urn:babel:orders:created","trace_id":"trace-1","data":{"filters":{},"big":12345678901234567890},'
             . '"meta":{"id":"m-1","schema_version":1,"ext":{"acme":{}}},"attempts":0,"extra":{}}';
@@ -210,7 +211,7 @@ final class BabelQueueArtemisQueueTest extends TestCase
 
         $this->makeQueue($stomp)->pop('orders')->release();
 
-        $this->assertSame($body, (string) $captured->body);
+        $this->assertSame(str_replace('"attempts":0', '"attempts":1', $body), (string) $captured->body);
     }
 
     public function test_release_moves_an_inbound_urn_alias_into_job(): void
@@ -234,7 +235,145 @@ final class BabelQueueArtemisQueueTest extends TestCase
 
         $this->makeQueue($stomp)->pop('orders')->release();
 
-        $this->assertSame('{"job":"urn:acme:a","trace_id":"t","data":{},"meta":{"id":"m-1","schema_version":1},"attempts":0}', (string) $captured->body);
+        $this->assertSame('{"job":"urn:acme:a","trace_id":"t","data":{},"meta":{"id":"m-1","schema_version":1},"attempts":1}', (string) $captured->body);
+    }
+
+    /** A body with everything a decode/encode round trip would damage, and a nested `attempts` that is data. */
+    private const FRAGILE_BODY = '{"job":"urn:babel:orders:created", "trace_id":"t-1","data":{"o":{},"l":[],"f":1.0,'
+        . '"e":1E5,"big":12345678901234567890,"s":"ü\/x\u00e9","attempts":9},"meta":{"id":"m-1","queue":"orders",'
+        . '"lang":"php","schema_version":1,"ext":{}},"attempts" : 0,"x_top":{}}';
+
+    public function test_every_republish_writes_the_same_counter_in_the_header_and_the_body(): void
+    {
+        $frame = new Frame('MESSAGE', ['bq_attempts' => '0'], self::FRAGILE_BODY);
+
+        foreach ([1, 2, 3] as $expected) {
+            $sent = $this->release($frame);
+
+            $this->assertSame((string) $expected, $sent['bq_attempts']);
+            $this->assertSame(
+                str_replace('"attempts" : 0', '"attempts" : ' . $expected, self::FRAGILE_BODY),
+                (string) $sent->body,
+                'only the top-level counter differs, byte for byte',
+            );
+
+            $frame = new Frame('MESSAGE', $sent->getHeaders(), (string) $sent->body);
+        }
+    }
+
+    public function test_the_broker_delivery_count_reaches_the_body_too(): void
+    {
+        $sent = $this->release(new Frame('MESSAGE', ['delivery-count' => '4'], self::FRAGILE_BODY));
+
+        $this->assertSame('5', $sent['bq_attempts']);
+        $this->assertSame(5, json_decode((string) $sent->body, true)['attempts']);
+    }
+
+    public function test_release_adds_the_counter_to_an_envelope_without_one(): void
+    {
+        $body = '{"job":"urn:acme:a","trace_id":"t","data":{},"meta":{"id":"m-1","schema_version":1}}';
+
+        $sent = $this->release(new Frame('MESSAGE', [], $body));
+
+        $this->assertSame('1', $sent['bq_attempts']);
+        $this->assertSame(substr($body, 0, -1) . ',"attempts":1}', (string) $sent->body);
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function bodiesThatAreNotRewritten(): array
+    {
+        $meta = '"meta":{"id":"m-1","schema_version":1}';
+
+        return [
+            'not JSON' => ['not-json'],
+            'a JSON list' => ['[1,2]'],
+            'a standard Laravel job' => ['{"uuid":"u","job":"Illuminate\\Queue\\CallQueuedHandler@call","data":{"command":"x"}}'],
+            'a standard Laravel job with attempts' => ['{"job":"Illuminate\\Queue\\CallQueuedHandler@call","data":{},"attempts":0}'],
+            'no identity' => ['{"trace_id":"t","data":{},' . $meta . ',"attempts":0}'],
+            'list data' => ['{"job":"urn:acme:a","data":[1],' . $meta . ',"attempts":0}'],
+            'another schema version' => ['{"job":"urn:acme:a","data":{},"meta":{"id":"m-1","schema_version":2},"attempts":0}'],
+            'a poison record' => ['{"job":"urn:acme:a","data":{},' . $meta . ',"attempts":0,"dead_letter":{"reason":"poison"}}'],
+            'a wrapped poison record' => ['{"raw":"not-json","dead_letter":{"reason":"poison"}}'],
+        ];
+    }
+
+    #[DataProvider('bodiesThatAreNotRewritten')]
+    public function test_a_body_that_is_not_an_envelope_is_written_back_as_it_is(string $body): void
+    {
+        $this->assertSame($body, (string) $this->release(new Frame('MESSAGE', [], $body))->body);
+        $this->assertSame($body, (string) $this->pushedRaw($body, ['attempts' => 3])->body);
+        $this->assertSame($body, (string) $this->pushedRaw($body)->body);
+    }
+
+    /**
+     * @return array<string, array{string, string}> the body's `attempts` member, the header written for it
+     */
+    public static function pushedCounters(): array
+    {
+        return [
+            'zero' => [',"attempts":0', '0'],
+            'a counter' => [',"attempts":2', '2'],
+            'no counter' => ['', '0'],
+            'negative' => [',"attempts":-1', '0'],
+            'a string' => [',"attempts":"3"', '0'],
+            'a fraction' => [',"attempts":1.5', '0'],
+        ];
+    }
+
+    #[DataProvider('pushedCounters')]
+    public function test_push_raw_mirrors_the_body_counter_in_the_header(string $member, string $header): void
+    {
+        $body = '{"job":"urn:acme:a","trace_id":"t","data":{},"meta":{"id":"m-1","schema_version":1}' . $member . '}';
+
+        $sent = $this->pushedRaw($body);
+
+        $this->assertSame($header, $sent['bq_attempts']);
+        $this->assertSame($body, (string) $sent->body);
+    }
+
+    public function test_push_raw_writes_the_callers_counter_to_the_header_and_the_body(): void
+    {
+        $sent = $this->pushedRaw(self::FRAGILE_BODY, ['attempts' => 5]);
+
+        $this->assertSame('5', $sent['bq_attempts']);
+        $this->assertSame(str_replace('"attempts" : 0', '"attempts" : 5', self::FRAGILE_BODY), (string) $sent->body);
+    }
+
+    /** Release one frame and return the republished message. */
+    private function release(Frame $frame): Message
+    {
+        $sent = null;
+        $stomp = Mockery::mock(StatefulStomp::class);
+        $stomp->shouldReceive('subscribe')->once();
+        $stomp->shouldReceive('read')->once()->andReturn($frame);
+        $stomp->shouldReceive('send')->once()->andReturnUsing(function (string $destination, Message $m) use (&$sent): bool {
+            $sent = $m;
+
+            return true;
+        });
+        $stomp->shouldReceive('ack')->once();
+
+        $this->makeQueue($stomp)->pop('orders')->release();
+
+        return $sent;
+    }
+
+    /** @param array<string, mixed> $options */
+    private function pushedRaw(string $body, array $options = []): Message
+    {
+        $sent = null;
+        $stomp = Mockery::mock(StatefulStomp::class);
+        $stomp->shouldReceive('send')->once()->andReturnUsing(function (string $destination, Message $m) use (&$sent): bool {
+            $sent = $m;
+
+            return true;
+        });
+
+        $this->makeQueue($stomp)->pushRaw($body, 'orders', $options);
+
+        return $sent;
     }
 
     public function test_destination_prefix_is_applied(): void
