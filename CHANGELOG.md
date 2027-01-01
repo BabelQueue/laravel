@@ -9,6 +9,36 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+## [1.13.1] - 2027-01-01
+
+The wire format does not change; the envelope stays at `schema_version: 1`.
+
+### Fixed
+- **`after_commit` is honoured by all four drivers.** The connection setting, `ShouldQueueAfterCommit` and the job's
+  `afterCommit` property were ignored by `push()` of a polyglot job on `babelqueue-redis`, by `push()` / `later()` of a
+  polyglot job on `babelqueue-sqs`, and by every job, standard ones included, on `babelqueue-rabbitmq` and
+  `babelqueue-artemis` (which never read `after_commit`). Such a message could be sent although the transaction was
+  rolled back. **Check your config:** wherever `after_commit => true` is already set, these dispatches now
+  wait for the commit; on RabbitMQ and Artemis that includes standard jobs.
+- A polyglot `push()` / `later()` held for the commit returns `meta.id` (delayed dispatch on `babelqueue-redis`
+  returned `null`, so `BabelQueue::later()` returned an empty string). A rolled back transaction never sends the
+  message with that id.
+- **SQS FIFO queues work with polyglot jobs.** On a `.fifo` queue `babelqueue-sqs` sent no `MessageGroupId`, which SQS
+  requires. A polyglot job now carries `MessageGroupId` (the job's `messageGroup` property or method, else `meta.queue`)
+  and `MessageDeduplicationId` (the job's `deduplicator` or `deduplicationId()`, else `meta.id`; not sent when that
+  returns nothing), and no `DelaySeconds`.
+- A dead-letter copy written to a `.fifo` queue, by `babelqueue-sqs` or the stock `sqs` connection, carries both fields:
+  grouped by the source queue's name, deduplicated on the SQS `MessageId` of the failed delivery (on `meta.id` when the
+  message did not come from SQS, and on the body's sha256 when there is no usable id).
+- `queue:retry` puts a failed message of a `babelqueue-sqs` connection back onto a `.fifo` queue with both fields:
+  grouped by `meta.queue` (by the queue name when the body has none, as a standard Laravel job), with a new
+  deduplication id on every retry. The stored body is never unserialized, so a job's own `messageGroup` and
+  deduplication methods are not applied on retry.
+
+### Changed
+- These paths now raise Laravel's `JobQueueing` / `JobQueued` events, as delayed dispatch on `babelqueue-redis` and the
+  stock drivers already do. For a polyglot job `payload()` is the envelope (no Laravel `uuid` or `displayName`).
+
 ## [1.13.0] - 2026-12-29
 
 MINOR: Laravel 13 support. The wire format does not change; the envelope stays at `schema_version: 1`.

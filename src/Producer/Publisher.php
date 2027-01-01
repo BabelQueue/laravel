@@ -40,6 +40,9 @@ final class Publisher
     /**
      * Publish a message and return its id (envelope meta.id).
      *
+     * On a connection with `after_commit`, a publish inside a database transaction is sent when the transaction
+     * commits. The id is returned at once; if the transaction is rolled back, the message with that id is never sent.
+     *
      * @param  string  $urn  The message URN (e.g. "urn:babel:orders:created").
      * @param  array<string, mixed>  $data  The pure JSON payload.
      * @param  string|null  $queue  Logical queue name, or null for the connection default.
@@ -55,7 +58,7 @@ final class Publisher
     }
 
     /**
-     * Publish a message after a delay, returning its id.
+     * Publish a message after a delay, returning its id. `after_commit` applies as it does to {@see publish()}.
      *
      * @param  DateTimeInterface|DateInterval|int  $delay
      * @param  array<string, mixed>  $data

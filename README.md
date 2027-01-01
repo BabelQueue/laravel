@@ -129,6 +129,51 @@ Continuing a trace from a handler? Implement `BabelQueue\Contracts\HasTraceId` o
 the downstream job (or pass the `traceId` argument) and the inbound `trace_id`
 is forwarded instead of a new one being minted.
 
+### Dispatching after a database transaction commits
+
+All four drivers honour Laravel's `after_commit` connection setting, `ShouldQueueAfterCommit` and the job's
+`afterCommit` property (`->afterCommit()` / `->beforeCommit()`), for `push` and for delayed dispatch:
+
+```php
+'bq-rabbit' => [
+    'driver'       => 'babelqueue-rabbitmq',
+    // ...
+    'after_commit' => true,
+],
+```
+
+Inside a transaction the message is sent when the outermost transaction commits, and not at all if it is rolled back.
+
+- The envelope is built when you dispatch, so `meta.id`, `trace_id` and `created_at` are those of that moment.
+- `push()`, `later()` and `BabelQueue::publish()` return the `meta.id` of a polyglot job at once, before anything is
+  sent. If the transaction is rolled back, no message with that id ever exists, so do not treat the id as proof of
+  delivery.
+- A delay the broker cannot honour (for a polyglot job, more than 900 seconds on SQS or any per-message delay on SQS
+  FIFO; for any job, a delay on a RabbitMQ exchange that is not `x-delayed-message`) is rejected by the dispatch call itself, not at the commit.
+- Dead-letter copies are sent immediately.
+
+### SQS FIFO queues
+
+On a queue whose name ends in `.fifo`, `babelqueue-sqs` sends a polyglot job with the two fields SQS FIFO uses, under
+the rules of Laravel's own SQS driver:
+
+| Field | Taken from | Otherwise |
+| --- | --- | --- |
+| `MessageGroupId` | the job's `messageGroup` property (`onGroup()` where your Laravel version has it) or method | the envelope's `meta.queue` (the queue name, if you passed a queue URL) |
+| `MessageDeduplicationId` | the job's `deduplicator`, or its `deduplicationId($payload, $queue)` method | the envelope's `meta.id` |
+
+If your deduplicator or method returns an empty value, no deduplication id is sent and the queue's content-based
+deduplication (which you must enable) applies. A FIFO queue accepts no per-message delay.
+
+- `pushRaw()` adds neither field; pass them in its `$options`.
+- A dead-letter copy on a `.fifo` queue is grouped by the source queue's name and deduplicated on the SQS `MessageId`
+  of the failed delivery (on `meta.id` when the message did not come from SQS, and on the sha256 of the body when there
+  is no usable id).
+- `queue:retry` groups a message by `meta.queue` (by the queue name when the body has none, as a standard Laravel job)
+  and gives it a new deduplication id each time: with `meta.id` SQS would drop a retry made within 5 minutes. It never
+  unserializes the stored body, so a job's own `messageGroup`, `deduplicator` and `deduplicationId()` are not applied
+  on retry.
+
 ## Consuming messages
 
 Map URNs to handlers in `config/babelqueue.php`:

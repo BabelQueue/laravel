@@ -4,10 +4,13 @@ declare(strict_types=1);
 
 namespace BabelQueue\Tests\Feature;
 
+use Aws\Result;
+use Aws\Sqs\SqsClient;
 use BabelQueue\Consumer\DeadLetterPublisher;
 use BabelQueue\Contracts\PolyglotMessage;
 use BabelQueue\Queue\BabelQueueSqsQueue;
 use BabelQueue\Queue\Concerns\ParsesPolyglotEnvelope;
+use BabelQueue\Queue\Jobs\BabelQueueSqsJob;
 use BabelQueue\Tests\TestCase;
 use Illuminate\Container\Container;
 use Illuminate\Contracts\Queue\Factory as QueueFactory;
@@ -176,7 +179,7 @@ final class DeadLetterPublisherTest extends TestCase
     public function test_explicit_dlq_queue_name_overrides_the_suffix(): void
     {
         $queue = Mockery::mock(QueueContract::class);
-        $queue->shouldReceive('pushRaw')->once()->with(Mockery::type('string'), 'failures')->andReturn('x');
+        $queue->shouldReceive('pushRaw')->once()->with(Mockery::type('string'), 'failures', [])->andReturn('x');
 
         $factory = Mockery::mock(QueueFactory::class);
         $factory->shouldReceive('connection')->once()->with('bq-redis')->andReturn($queue);
@@ -269,6 +272,106 @@ final class DeadLetterPublisherTest extends TestCase
     {
         // A message from a Redis connection dead-lettered onto an SQS connection gets the SQS name.
         $this->assertSame('orders-dlq', $this->dlqTarget(BabelQueueSqsQueue::class, 'orders', ['connection' => 'bq-sqs']));
+    }
+
+    /**
+     * Publish `$body`, consumed from `$source`, through a real SQS queue over a mocked client, returning the
+     * `sendMessage` arguments. With `$delivery` the message is an SQS one holding those raw fields, else it comes from
+     * a source that is not SQS.
+     *
+     * @param  class-string<SqsQueue>  $driver
+     * @param  array<string, string>|null  $delivery
+     * @return array<string, mixed>
+     */
+    private function dlqSend(string $source, string $body, string $driver = BabelQueueSqsQueue::class, string $reason = 'failed', ?array $delivery = null): array
+    {
+        $sent = [];
+        $sqs = Mockery::mock(SqsClient::class);
+        $sqs->shouldReceive('sendMessage')->once()->andReturnUsing(function (array $args) use (&$sent): Result {
+            $sent = $args;
+
+            return new Result(['MessageId' => 'sqs-1']);
+        });
+
+        $queue = new $driver($sqs, 'orders', 'https://sqs.eu-west-1.amazonaws.com/123456789012');
+        $queue->setContainer($this->app);
+
+        $factory = Mockery::mock(QueueFactory::class);
+        $factory->shouldReceive('connection')->once()->andReturn($queue);
+
+        $message = $delivery === null
+            ? $this->message($source, 'bq-sqs', $body)
+            : new BabelQueueSqsJob($this->app, $sqs, ['Body' => $body, 'ReceiptHandle' => 'rh-1'] + $delivery, 'bq-sqs', $source);
+
+        (new DeadLetterPublisher($factory, ['enabled' => true]))->publish($message, $reason);
+
+        return $sent;
+    }
+
+    public function test_a_fifo_dlq_copy_of_a_message_from_outside_sqs_is_deduplicated_on_meta_id(): void
+    {
+        foreach ([BabelQueueSqsQueue::class, SqsQueue::class] as $driver) {
+            $sent = $this->dlqSend('https://sqs.eu-west-1.amazonaws.com/123456789012/orders.fifo', self::BODY, $driver);
+
+            $this->assertStringEndsWith('/orders-dlq.fifo', $sent['QueueUrl'], $driver);
+            $this->assertSame('orders.fifo', $sent['MessageGroupId'], $driver);
+            $this->assertSame('m1', $sent['MessageDeduplicationId'], $driver);
+            $this->assertArrayNotHasKey('DelaySeconds', $sent, $driver);
+        }
+    }
+
+    public function test_a_fifo_dlq_copy_of_a_body_without_a_usable_meta_id_is_deduplicated_on_its_bytes(): void
+    {
+        $bodies = [
+            'not json' => 'not json',
+            'list data' => '{"job":"urn:a","data":[1,2],"meta":{"id":"m1"}}',
+            'no meta.id' => '{"job":"urn:a","data":{},"meta":{},"attempts":1}',
+            'meta.id SQS would reject' => '{"job":"urn:a","data":{},"meta":{"id":"has space"},"attempts":1}',
+            'meta.id too long' => '{"job":"urn:a","data":{},"meta":{"id":"'.str_repeat('a', 129).'"},"attempts":1}',
+        ];
+
+        foreach ($bodies as $name => $body) {
+            $sent = $this->dlqSend('orders.fifo', $body, reason: 'poison');
+
+            $this->assertSame('orders.fifo', $sent['MessageGroupId'], $name);
+            $this->assertSame(hash('sha256', $body), $sent['MessageDeduplicationId'], $name);
+        }
+    }
+
+    public function test_a_fifo_dlq_copy_of_an_sqs_delivery_is_deduplicated_on_its_message_id(): void
+    {
+        $source = 'https://sqs.eu-west-1.amazonaws.com/123456789012/orders.fifo';
+        $send = fn (string $messageId, string $body = self::BODY): array => $this->dlqSend(
+            $source,
+            $body,
+            delivery: ['MessageId' => $messageId],
+        );
+
+        // The same delivery written twice (a crash between the write and the delete) is one copy ...
+        $this->assertSame('sqs-msg-1', $send('sqs-msg-1')['MessageDeduplicationId']);
+        $this->assertSame('sqs-msg-1', $send('sqs-msg-1')['MessageDeduplicationId']);
+        // ... while the same meta.id put back on the source queue is a new delivery, and keeps its own copy.
+        $this->assertSame('sqs-msg-2', $send('sqs-msg-2')['MessageDeduplicationId']);
+
+        $this->assertSame('sqs-msg-3', $send('sqs-msg-3', 'not json')['MessageDeduplicationId']);
+        $this->assertSame('orders.fifo', $send('sqs-msg-1')['MessageGroupId']);
+    }
+
+    public function test_a_fifo_dlq_copy_of_an_sqs_delivery_without_a_message_id_falls_back(): void
+    {
+        $sent = $this->dlqSend('orders.fifo', self::BODY, delivery: []);
+        $this->assertSame('m1', $sent['MessageDeduplicationId']);
+
+        $sent = $this->dlqSend('orders.fifo', 'not json', delivery: ['MessageId' => '']);
+        $this->assertSame(hash('sha256', 'not json'), $sent['MessageDeduplicationId']);
+    }
+
+    public function test_a_standard_sqs_dlq_copy_gets_neither_fifo_field(): void
+    {
+        $sent = $this->dlqSend('orders', self::BODY);
+
+        $this->assertArrayNotHasKey('MessageGroupId', $sent);
+        $this->assertArrayNotHasKey('MessageDeduplicationId', $sent);
     }
 
     private function message(string $queue, string $connection, string $body): PolyglotMessage

@@ -7,7 +7,9 @@ namespace BabelQueue\Consumer;
 use BabelQueue\Codec\EnvelopeCodec;
 use BabelQueue\Contracts\PolyglotMessage;
 use BabelQueue\DeadLetter\DeadLetter;
+use BabelQueue\Queue\BabelQueueSqsQueue;
 use Illuminate\Contracts\Queue\Factory as QueueFactory;
+use Illuminate\Queue\Jobs\SqsJob;
 use Illuminate\Queue\SqsQueue;
 use Throwable;
 
@@ -96,7 +98,9 @@ final class DeadLetterPublisher
             $destination = $this->queue->connection($connection);
             $target = $this->target($message, $destination instanceof SqsQueue);
 
-            $destination->pushRaw($body, $target);
+            $destination->pushRaw($body, $target, $destination instanceof SqsQueue && str_ends_with($target, '.fifo')
+                ? $this->fifoOptions($message, $queue, $rawBody)
+                : []);
         } catch (Throwable $writeError) {
             // A failed write is its own failure type: the Redis consume job leaves the reservation in
             // `:reserved` for it instead of releasing the message (ADR-0036 decision 7).
@@ -126,6 +130,32 @@ final class DeadLetterPublisher
         }
 
         return $queue . $suffix;
+    }
+
+    /**
+     * The fields an SQS FIFO dead-letter queue requires (§3.3), grouped by the source queue's name.
+     *
+     * The deduplication id is the SQS `MessageId` of the source delivery (§3.5): writing one delivery twice (a crash
+     * between this write and the delete) leaves one copy, while a message put back on the source queue is a new
+     * delivery, whose copy SQS would silently drop within 5 minutes if it were deduplicated on `meta.id`. A source
+     * that is not SQS has no such id and uses `meta.id`. With neither in a form SQS takes (the body does not decode,
+     * or another producer wrote an unusable id) it is the sha256 of the body's bytes.
+     *
+     * @return array{MessageGroupId: string, MessageDeduplicationId: string}
+     */
+    private function fifoOptions(PolyglotMessage $message, string $sourceQueue, string $rawBody): array
+    {
+        $id = $message instanceof SqsJob ? (string) ($message->getSqsJob()['MessageId'] ?? '') : '';
+
+        if (! BabelQueueSqsQueue::isFifoIdentifier($id)) {
+            $metaId = EnvelopeCodec::decode($rawBody, static function (): void {})['meta']['id'] ?? null;
+            $id = is_scalar($metaId) ? (string) $metaId : '';
+        }
+
+        return [
+            'MessageGroupId' => BabelQueueSqsQueue::queueName($sourceQueue),
+            'MessageDeduplicationId' => BabelQueueSqsQueue::isFifoIdentifier($id) ? $id : hash('sha256', $rawBody),
+        ];
     }
 
     /**

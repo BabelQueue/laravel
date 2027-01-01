@@ -11,6 +11,7 @@ use BabelQueue\Queue\Concerns\PublishesPolyglotBatches;
 use BabelQueue\Queue\Jobs\BabelQueueSqsJob;
 use BabelQueue\Support\SchemaVersionGate;
 use Illuminate\Queue\SqsQueue;
+use Illuminate\Support\Str;
 
 /**
  * An Amazon SQS queue that speaks the BabelQueue polyglot protocol — both ways.
@@ -22,6 +23,11 @@ use Illuminate\Queue\SqsQueue;
  * so a Go/Python/... consumer can route on bq-job and trace on bq-trace-id without
  * decoding the body. Standard Laravel jobs pass straight through to the parent
  * {@see SqsQueue} (no attributes), so this stays a drop-in replacement.
+ *
+ * On a FIFO queue (`.fifo`) a polyglot job also gets `MessageGroupId` and `MessageDeduplicationId` (§3.3, §3.5),
+ * under the names and rules of Laravel's own SQS driver: the job's `messageGroup` property or method, else the
+ * envelope's `meta.queue`; the job's `deduplicator` or `deduplicationId()`, else `meta.id` (blank: not sent, so the
+ * queue's content-based deduplication applies). {@see pushRaw()} never adds them: its caller does.
  *
  * Consume: pop() performs the same visibility-timeout receive as the parent, but also
  * requests the message attributes, version-gates on `bq-schema-version` (§3.7) and
@@ -39,7 +45,8 @@ class BabelQueueSqsQueue extends SqsQueue
      * @param  \BabelQueue\Contracts\ShouldQueuePolyglot|object|string  $job
      * @param  mixed  $data
      * @param  string|null  $queue
-     * @return mixed
+     * @return mixed For a polyglot job, the message id (meta.id), also when the send waits for the commit; a
+     *               transaction that is rolled back never sends the message with that id.
      */
     public function push($job, $data = '', $queue = null)
     {
@@ -54,14 +61,15 @@ class BabelQueueSqsQueue extends SqsQueue
      * Push a job after a delay. A polyglot job is sent as the strict envelope with `DelaySeconds`
      * (§3.4); a delay SQS cannot honour is rejected with a {@see BabelQueueException} and never
      * silently dropped or truncated: more than {@see self::MAX_DELAY_SECONDS} seconds on any queue, or
-     * any per-message delay on a FIFO queue (`.fifo`, which supports only a queue-level delay).
+     * any per-message delay on a FIFO queue (`.fifo`, which supports only a queue-level delay). The
+     * rejection is thrown by this call, even when the send itself waits for the commit (`after_commit`).
      * Standard Laravel jobs pass straight through to the parent.
      *
      * @param  \DateTimeInterface|\DateInterval|int  $delay
      * @param  \BabelQueue\Contracts\ShouldQueuePolyglot|object|string  $job
      * @param  mixed  $data
      * @param  string|null  $queue
-     * @return mixed
+     * @return mixed For a polyglot job, the message id (meta.id), also when the send waits for the commit.
      */
     public function later($delay, $job, $data = '', $queue = null)
     {
@@ -79,17 +87,33 @@ class BabelQueueSqsQueue extends SqsQueue
                 self::MAX_DELAY_SECONDS,
             ));
         }
-        if ($seconds > 0 && str_ends_with($this->getQueue($resolved), '.fifo')) {
+        if ($seconds > 0 && $this->isFifo($resolved)) {
             throw new BabelQueueException(
                 'SQS FIFO queues do not support a per-message delay; configure a queue-level DelaySeconds instead (broker-bindings.md §3.4).',
             );
         }
 
         $payload = EnvelopeCodec::fromJob($job, $resolved);
+        $id = $payload['meta']['id'];
+        $metaQueue = $payload['meta']['queue'];
 
-        $this->pushRaw(EnvelopeCodec::encode($payload), $queue, ['DelaySeconds' => $seconds]);
+        $this->enqueueUsing(
+            $job,
+            EnvelopeCodec::encode($payload),
+            $queue,
+            $delay,
+            function ($body, $queue, $delay) use ($job, $id, $metaQueue) {
+                // A FIFO queue takes no `DelaySeconds` at all, not even 0. Elsewhere the delay is read again at send
+                // time: a DateTimeInterface delay has shrunk while waiting for the commit.
+                $this->pushRaw($body, $queue, $this->isFifo($queue)
+                    ? $this->fifoOptions($job, $queue, $body, $id, $metaQueue)
+                    : ['DelaySeconds' => $this->secondsUntil($delay)]);
 
-        return $payload['meta']['id'];
+                return $id;
+            },
+        );
+
+        return $id;
     }
 
     /**
@@ -176,15 +200,88 @@ class BabelQueueSqsQueue extends SqsQueue
     }
 
     /**
-     * Encode a polyglot job as the canonical envelope and send it; returns meta.id.
+     * Encode a polyglot job as the canonical envelope and send it, after the commit when the job or the
+     * connection asks for `after_commit`; returns meta.id.
      */
     protected function pushPolyglot(ShouldQueuePolyglot $job, ?string $queue): string
     {
         $payload = EnvelopeCodec::fromJob($job, $queue ?? $this->default);
 
-        $this->pushRaw(EnvelopeCodec::encode($payload), $queue);
+        $id = $payload['meta']['id'];
+        $metaQueue = $payload['meta']['queue'];
 
-        return $payload['meta']['id'];
+        $this->enqueueUsing(
+            $job,
+            EnvelopeCodec::encode($payload),
+            $queue,
+            null,
+            function ($body, $queue) use ($job, $id, $metaQueue) {
+                $this->pushRaw($body, $queue, $this->isFifo($queue)
+                    ? $this->fifoOptions($job, $queue, $body, $id, $metaQueue)
+                    : []);
+
+                return $id;
+            },
+        );
+
+        return $id;
+    }
+
+    /**
+     * The queue name of a queue name or queue URL: its last path segment.
+     *
+     * @internal
+     */
+    public static function queueName(string $queue): string
+    {
+        return Str::afterLast(rtrim($queue, '/'), '/');
+    }
+
+    /**
+     * Whether SQS takes the value as a `MessageGroupId` / `MessageDeduplicationId`: 1-128 ASCII letters, digits and
+     * punctuation. For values read back from a message body, which another producer may have written.
+     *
+     * @internal
+     */
+    public static function isFifoIdentifier(string $value): bool
+    {
+        return preg_match('/\A[!-~]{1,128}\z/', $value) === 1;
+    }
+
+    private function isFifo(?string $queue): bool
+    {
+        return str_ends_with($this->getQueue($queue), '.fifo');
+    }
+
+    /**
+     * The FIFO fields of a polyglot job, read at send time like {@see SqsQueue::getQueueableOptions()} does. That method
+     * is not called: its deduplication id defaults to a random UUID, not `meta.id`.
+     *
+     * @return array{MessageGroupId: string, MessageDeduplicationId?: string}
+     */
+    private function fifoOptions(object $job, ?string $queue, string $body, string $id, string $metaQueue): array
+    {
+        $queue = $queue ?: $this->default;
+        // An empty result counts as none, `false` included: SQS rejects an empty id.
+        $toString = static fn ($value): ?string => (string) $value === '' ? null : (string) $value;
+
+        $group = transform(
+            $job->messageGroup ?? (method_exists($job, 'messageGroup') ? $job->messageGroup() : null),
+            $toString,
+        );
+        $options = ['MessageGroupId' => $group ?? self::queueName($metaQueue ?: $this->getQueue($queue))];
+
+        $deduplicationId = transform(match (true) {
+            isset($job->deduplicator) && is_callable($job->deduplicator) => call_user_func($job->deduplicator, $body, $queue),
+            method_exists($job, 'deduplicationId') => $job->deduplicationId($body, $queue),
+            default => $id,
+        }, $toString);
+
+        if ($deduplicationId !== null) {
+            $options['MessageDeduplicationId'] = $deduplicationId;
+        }
+
+        return $options;
     }
 
     /**

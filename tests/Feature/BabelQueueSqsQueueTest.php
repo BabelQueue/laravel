@@ -375,6 +375,124 @@ final class BabelQueueSqsQueueTest extends TestCase
         $this->assertNull($this->queue($sqs)->pop());
     }
 
+    /**
+     * @param  list<array<string, mixed>>  $sent
+     * @return array<string, mixed> the only message sent
+     */
+    private function sendOne(callable $send, array &$sent = []): array
+    {
+        $send($this->queue($this->recordingClient($sent)));
+        $this->assertCount(1, $sent);
+
+        return $sent[0];
+    }
+
+    public function test_a_polyglot_push_to_a_fifo_queue_defaults_to_meta_queue_and_meta_id(): void
+    {
+        $id = null;
+        $message = $this->sendOne(function (BabelQueueSqsQueue $queue) use (&$id): void {
+            $id = $queue->push(new SqsOrderJob(), '', 'orders.fifo');
+        });
+
+        $this->assertSame(self::PREFIX.'/orders.fifo', $message['QueueUrl']);
+        $this->assertSame('orders.fifo', $message['MessageGroupId']);
+        $this->assertSame($id, $message['MessageDeduplicationId']);
+        $this->assertSame('urn:babel:orders:created', $message['MessageAttributes']['bq-job']['StringValue']);
+        $this->assertArrayNotHasKey('DelaySeconds', $message);
+    }
+
+    public function test_a_zero_delay_on_a_fifo_queue_sends_no_delay_seconds(): void
+    {
+        $message = $this->sendOne(fn (BabelQueueSqsQueue $queue) => $queue->later(0, new SqsOrderJob(), '', 'orders.fifo'));
+
+        $this->assertArrayNotHasKey('DelaySeconds', $message);
+        $this->assertSame('orders.fifo', $message['MessageGroupId']);
+        $this->assertSame(json_decode($message['MessageBody'], true)['meta']['id'], $message['MessageDeduplicationId']);
+    }
+
+    public function test_a_job_can_set_its_message_group_and_deduplication_id_by_property(): void
+    {
+        $job = new SqsGroupedByPropertyJob();
+        $job->messageGroup = 'customer-42';
+        $job->deduplicator = fn (string $body, string $queue): string => $queue.':'.json_decode($body, true)['data']['order_id'];
+
+        $message = $this->sendOne(fn (BabelQueueSqsQueue $queue) => $queue->push($job, '', 'orders.fifo'));
+
+        $this->assertSame('customer-42', $message['MessageGroupId']);
+        $this->assertSame('orders.fifo:7', $message['MessageDeduplicationId']);
+    }
+
+    public function test_a_job_can_set_its_message_group_and_deduplication_id_by_method(): void
+    {
+        $message = $this->sendOne(fn (BabelQueueSqsQueue $queue) => $queue->later(0, new SqsGroupedByMethodJob(), '', 'orders.fifo'));
+
+        $this->assertSame('customer-7', $message['MessageGroupId']);
+        $this->assertSame('order-7', $message['MessageDeduplicationId']);
+    }
+
+    /**
+     * `false` is not blank to Laravel's `transform()`, but it casts to an empty string.
+     *
+     * @return array<string, array{mixed}>
+     */
+    public static function emptyFifoValues(): array
+    {
+        return ['empty string' => [''], 'spaces' => ['  '], 'null' => [null], 'false' => [false]];
+    }
+
+    #[DataProvider('emptyFifoValues')]
+    public function test_an_empty_deduplication_id_is_left_out_and_an_empty_group_falls_back(mixed $empty): void
+    {
+        $job = new SqsGroupedByPropertyJob();
+        $job->messageGroup = $empty;
+        $job->deduplicator = fn (): mixed => $empty;
+
+        $message = $this->sendOne(fn (BabelQueueSqsQueue $queue) => $queue->push($job, '', 'orders.fifo'));
+
+        $this->assertSame('orders.fifo', $message['MessageGroupId']);
+        $this->assertArrayNotHasKey('MessageDeduplicationId', $message);
+    }
+
+    public function test_a_queue_url_is_grouped_by_its_queue_name(): void
+    {
+        $url = 'https://sqs.eu-west-1.amazonaws.com/999999999999/invoices.fifo';
+
+        $message = $this->sendOne(fn (BabelQueueSqsQueue $queue) => $queue->push(new SqsOrderJob(), '', $url));
+
+        $this->assertSame($url, $message['QueueUrl']);
+        $this->assertSame('invoices.fifo', $message['MessageGroupId']);
+    }
+
+    public function test_a_standard_queue_gets_neither_fifo_field(): void
+    {
+        $job = new SqsGroupedByPropertyJob();
+        $job->messageGroup = 'customer-42';
+
+        $sent = [];
+        $queue = $this->queue($this->recordingClient($sent));
+        $queue->push($job);
+        $queue->later(0, new SqsGroupedByMethodJob());
+
+        $this->assertCount(2, $sent);
+
+        foreach ($sent as $message) {
+            $this->assertArrayNotHasKey('MessageGroupId', $message);
+            $this->assertArrayNotHasKey('MessageDeduplicationId', $message);
+        }
+    }
+
+    public function test_push_raw_adds_no_fifo_field_and_keeps_the_callers(): void
+    {
+        $sent = [];
+        $queue = $this->queue($this->recordingClient($sent));
+        $queue->pushRaw(self::VALID_BODY, 'orders.fifo');
+        $queue->pushRaw(self::VALID_BODY, 'orders.fifo', ['MessageGroupId' => 'mine', 'MessageDeduplicationId' => 'once']);
+
+        $this->assertArrayNotHasKey('MessageGroupId', $sent[0]);
+        $this->assertArrayNotHasKey('MessageDeduplicationId', $sent[0]);
+        $this->assertSame(['mine', 'once'], [$sent[1]['MessageGroupId'], $sent[1]['MessageDeduplicationId']]);
+    }
+
     public function test_standard_laravel_payload_gets_no_message_attributes(): void
     {
         $captured = null;
@@ -399,6 +517,49 @@ final class BabelQueueSqsQueueTest extends TestCase
 
 final class SqsOrderJob implements ShouldQueuePolyglot
 {
+    public function getBabelUrn(): string
+    {
+        return 'urn:babel:orders:created';
+    }
+
+    /** @return array<string, mixed> */
+    public function toPayload(): array
+    {
+        return ['order_id' => 7];
+    }
+}
+
+final class SqsGroupedByPropertyJob implements ShouldQueuePolyglot
+{
+    public mixed $messageGroup = null;
+
+    /** @var callable|null */
+    public $deduplicator = null;
+
+    public function getBabelUrn(): string
+    {
+        return 'urn:babel:orders:created';
+    }
+
+    /** @return array<string, mixed> */
+    public function toPayload(): array
+    {
+        return ['order_id' => 7];
+    }
+}
+
+final class SqsGroupedByMethodJob implements ShouldQueuePolyglot
+{
+    public function messageGroup(): string
+    {
+        return 'customer-7';
+    }
+
+    public function deduplicationId(string $payload, string $queue): string
+    {
+        return 'order-7';
+    }
+
     public function getBabelUrn(): string
     {
         return 'urn:babel:orders:created';
