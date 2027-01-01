@@ -6,16 +6,19 @@ namespace BabelQueue\Tests\Feature;
 
 use BabelQueue\Codec\EnvelopeCodec;
 use BabelQueue\Contracts\ShouldQueuePolyglot;
+use BabelQueue\Exceptions\InvalidEnvelopeException;
 use BabelQueue\Queue\BabelQueueArtemisQueue;
 use BabelQueue\Queue\Connectors\BabelQueueArtemisConnector;
 use BabelQueue\Queue\Jobs\BabelQueueArtemisJob;
 use BabelQueue\Tests\TestCase;
+use BabelQueue\Validation\EnvelopeValidator;
 use Mockery;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Stomp\Client;
 use Stomp\StatefulStomp;
 use Stomp\Transport\Frame;
 use Stomp\Transport\Message;
+use Stomp\Transport\Parser;
 
 /**
  * The Artemis (STOMP) driver, exercised against a mocked STOMP client (no broker): the produce
@@ -405,8 +408,155 @@ final class BabelQueueArtemisQueueTest extends TestCase
         $this->assertSame($body, (string) $this->pushedRaw($body)->body);
     }
 
+    /** What a producer put on the message: all of it has to be on the republished copy. */
+    private const MESSAGE_HEADERS = [
+        'bq_app_id' => 'babelqueue',
+        'bq_schema_version' => '1',
+        'bq_source_lang' => 'java',
+        'correlation-id' => 'trace-1',
+        'traceparent' => '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01',
+        'tracestate' => 'vendor=a:b',
+        'persistent' => 'true',
+        'priority' => '9',
+        'expires' => '1900000000000',
+        'type' => 'urn:babel:orders:created',
+        'reply-to' => '/queue/replies',
+        '_AMQ_GROUP_ID' => 'group-1',
+        '_AMQ_LVQ_NAME' => 'key-1',
+        'x-tenant' => 'acme',
+        'x-empty' => '',
+        '123' => 'a header named like a number',
+    ];
+
+    /** What STOMP and Artemis put on a delivery, and the schedule of an earlier send. */
+    private const DELIVERY_HEADERS = [
+        'destination' => 'orders',
+        'destination-type' => 'ANYCAST',
+        'message-id' => '257,263',
+        'subscription' => '4300202736002480550',
+        'ack' => '257,263',
+        'redelivered' => 'true',
+        'timestamp' => '1798836139490',
+        'content-length' => '7',
+        'receipt' => '0c6c740be17a6ed162474e9b39a178be',
+        'transaction' => 'tx-1',
+        'delivery-count' => '2',
+        'JMSXDeliveryCount' => '3',
+        'JMSXUserID' => 'someone',
+        '_AMQ_VALIDATED_USER' => 'someone',
+        '_AMQ_ROUTING_TYPE' => '1',
+        '_AMQ_ACTUAL_EXPIRY' => '1798836139490',
+        '_AMQ_DUPL_ID' => 'once-only',
+        '_AMQ_SCHED_DELIVERY' => '1798836100250',
+        '_AMQ_ORIG_ADDRESS' => 'orders',
+        '_AMQ_ORIG_QUEUE' => 'orders',
+        '__AMQ_CID' => 'ddcd7c85-0623-11f2-81e0-96d2caea03ce',
+        'AMQ_SCHEDULED_DELAY' => '700',
+        'AMQ_SCHEDULED_PERIOD' => '700',
+        'bq_delay' => '700',
+        'NATIVE_MESSAGE_ID' => 'ID:9265d98f-1e9b-4e2d-9785-42f25a466ac6:2:1:1-1',
+        'JMS_AMQP_HEADER' => 'true',
+        'JMS_AMQP_MA_x-opt-jms-msg-type' => '5',
+    ];
+
+    /**
+     * @return array<string, array{int}>
+     */
+    public static function releaseDelays(): array
+    {
+        return ['at once' => [0], 'delayed' => [5]];
+    }
+
+    #[DataProvider('releaseDelays')]
+    public function test_release_keeps_the_message_headers_and_only_those_over_two_retries(int $delay): void
+    {
+        $body = EnvelopeCodec::encode(EnvelopeCodec::fromJob(new ArtemisOrderJob(), 'orders'));
+        $frame = new Frame('MESSAGE', self::MESSAGE_HEADERS + self::DELIVERY_HEADERS + ['bq_attempts' => '4'], $body);
+        $scheduled = $delay > 0 ? ['AMQ_SCHEDULED_DELAY' => (string) ($delay * 1000)] : [];
+
+        foreach ([5, 6] as $attempts) {
+            $sent = $this->release($frame, $delay);
+
+            $expected = self::MESSAGE_HEADERS + $scheduled
+                + ['content-type' => 'application/json', 'bq_attempts' => (string) $attempts];
+            $actual = $sent->getHeaders();
+            ksort($expected, SORT_STRING);
+            ksort($actual, SORT_STRING);
+
+            $this->assertSame($expected, $actual);
+
+            // The next delivery: the copy as sent, with the headers the broker adds to it.
+            $frame = new Frame('MESSAGE', $sent->getHeaders() + self::DELIVERY_HEADERS, (string) $sent->body);
+        }
+    }
+
+    public function test_release_does_not_add_message_attributes_the_delivery_did_not_have(): void
+    {
+        $body = EnvelopeCodec::encode(EnvelopeCodec::fromJob(new ArtemisOrderJob(), 'orders'));
+
+        $sent = $this->release(new Frame('MESSAGE', ['correlation-id' => ''], $body));
+
+        $this->assertSame(['content-type' => 'application/json', 'bq_attempts' => '1'], $sent->getHeaders());
+    }
+
+    public function test_a_header_value_that_needs_escaping_stays_one_header_on_the_wire(): void
+    {
+        $value = "a:b\\\r\nbq_schema_version:9\n\nbody";
+        $body = EnvelopeCodec::encode(EnvelopeCodec::fromJob(new ArtemisOrderJob(), 'orders'));
+
+        $sent = $this->release(new Frame('MESSAGE', ['bq_schema_version' => '1', 'x-note:1' => $value], $body));
+        $this->assertSame($value, $sent['x-note:1']);
+
+        $parser = new Parser();
+        $parser->addData((string) $sent);
+        $read = $parser->nextFrame();
+
+        $this->assertSame($value, $read['x-note:1']);
+        $this->assertSame('1', $read['bq_schema_version']);
+        $this->assertSame((string) $sent->body, $read->body);
+    }
+
+    public function test_a_rejected_schema_version_is_rejected_again_after_a_release(): void
+    {
+        config(['babelqueue.handlers' => ['urn:babel:orders:created' => ArtemisRecordingHandler::class]]);
+        ArtemisRecordingHandler::$runs = 0;
+
+        // The body passes the gate, the header does not: only the header can keep rejecting it.
+        $body = EnvelopeCodec::encode(EnvelopeCodec::fromJob(new ArtemisOrderJob(), 'orders'));
+        $frame = new Frame('MESSAGE', ['bq_schema_version' => '2'], $body);
+
+        foreach ([1, 2] as $delivery) {
+            $job = $this->pop($frame);
+
+            $this->assertSame(BabelQueueArtemisJob::UNSUPPORTED_SCHEMA_URN_PREFIX . '2', $job->getUrn(), "delivery $delivery");
+
+            $frame = new Frame('MESSAGE', $this->release($frame)->getHeaders(), $body);
+        }
+
+        try {
+            $this->pop($frame)->fire();
+            $this->fail('A rejected message must not be consumed.');
+        } catch (InvalidEnvelopeException $e) {
+            $this->assertSame(EnvelopeValidator::REASON_UNSUPPORTED_SCHEMA_VERSION, $e->reason());
+        }
+
+        $this->assertSame(0, ArtemisRecordingHandler::$runs);
+    }
+
+    private function pop(Frame $frame): BabelQueueArtemisJob
+    {
+        $stomp = Mockery::mock(StatefulStomp::class);
+        $stomp->shouldReceive('subscribe')->once();
+        $stomp->shouldReceive('read')->once()->andReturn($frame);
+
+        $job = $this->makeQueue($stomp)->pop('orders');
+        $this->assertInstanceOf(BabelQueueArtemisJob::class, $job);
+
+        return $job;
+    }
+
     /** Release one frame and return the republished message. */
-    private function release(Frame $frame): Message
+    private function release(Frame $frame, int $delay = 0): Message
     {
         $sent = null;
         $stomp = Mockery::mock(StatefulStomp::class);
@@ -419,7 +569,7 @@ final class BabelQueueArtemisQueueTest extends TestCase
         });
         $stomp->shouldReceive('ack')->once();
 
-        $this->makeQueue($stomp)->pop('orders')->release();
+        $this->makeQueue($stomp)->pop('orders')->release($delay);
 
         return $sent;
     }
@@ -577,6 +727,17 @@ final class ArtemisOrderJob implements ShouldQueuePolyglot
     public function toPayload(): array
     {
         return ['order_id' => 7];
+    }
+}
+
+final class ArtemisRecordingHandler
+{
+    public static int $runs = 0;
+
+    /** @param array<string, mixed> $data */
+    public function handle(array $data): void
+    {
+        self::$runs++;
     }
 }
 

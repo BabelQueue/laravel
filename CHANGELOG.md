@@ -30,6 +30,12 @@ The wire format does not change; the envelope stays at `schema_version: 1`.
   already tried twice; with the option, the value is written into the envelope too. **Check a worker that listens on
   the dead-letter queue:** the copy carries the used count, so that worker needs a `--tries` above it (a copy written
   after `--tries=3` needs at least 3), or push the copy back with `['attempts' => 0]`.
+- A message released on `babelqueue-artemis` keeps its headers (`bq_schema_version`, `bq_source_lang`, `bq_app_id`,
+  `traceparent`, `tracestate`, `priority`, `persistent`, `expires`, message group, your own): the republished copy
+  carried only `content-type`, `bq_attempts` and `correlation-id`, so the trace context was lost and a message rejected
+  for its `bq_schema_version` reached the handler on its second delivery. Headers of the delivery itself and an earlier
+  delay are not copied. **Check messages sent with a TTL:** the copy now keeps `expires`, so a message that expires
+  while it waits for a retry is expired by the broker and does not reach `failed_jobs` or the dead-letter queue.
 
 ### Changed
 - On `babelqueue-sqs` and `babelqueue-artemis`, `attempts()`, as a handler, `failed()` and your own code see it, now
