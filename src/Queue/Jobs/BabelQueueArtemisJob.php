@@ -7,6 +7,7 @@ namespace BabelQueue\Queue\Jobs;
 use BabelQueue\Contracts\PolyglotMessage;
 use BabelQueue\Queue\BabelQueueArtemisQueue;
 use BabelQueue\Queue\Concerns\ParsesPolyglotEnvelope;
+use BabelQueue\Support\AttemptCounter;
 use BabelQueue\Support\SchemaVersionGate;
 use Illuminate\Container\Container;
 use Illuminate\Queue\Jobs\Job;
@@ -95,17 +96,17 @@ class BabelQueueArtemisJob extends Job implements PolyglotMessage
     }
 
     /**
-     * Attempts made before this delivery (broker-bindings.md §7.5):
-     * `max(body.attempts, delivery-count)`, where the AMQP `delivery-count` is 0-based (0 on a
-     * first delivery) and maps directly, with no -1. A first delivery therefore reads 0, and the
-     * count a runtime recorded on republish is never lowered by the broker's own count.
+     * Number of times this job has been attempted (this delivery included), as Laravel's worker compares it with
+     * `--tries`.
      *
-     * This differs from the 1-based count Laravel's workers usually see, on `babelqueue-artemis`
-     * connections only (GR-6).
+     * The attempts made before this delivery are `max(body.attempts, delivery-count)` (broker-bindings.md §7.5),
+     * where the AMQP `delivery-count` is 0-based (0 on a first delivery) and maps directly, with no -1, so the count
+     * a runtime recorded on republish is never lowered by the broker's own count. The prior count is capped so that
+     * a counter at the integer limit cannot overflow into a float.
      */
     public function attempts(): int
     {
-        return max($this->priorAttempts(), $this->deliveryCount());
+        return min(max($this->priorAttempts(), $this->deliveryCount()), PHP_INT_MAX - 1) + 1;
     }
 
     /**
@@ -128,7 +129,7 @@ class BabelQueueArtemisJob extends Job implements PolyglotMessage
         parent::release($delay);
 
         // Republish first (at-least-once), then ack the original delivery.
-        $this->artemis->republish($this->frame, $this->queue, $this->attempts() + 1, (int) $delay);
+        $this->artemis->republish($this->frame, $this->queue, $this->attempts(), (int) $delay);
 
         $this->artemis->ackFrame($this->frame);
     }
@@ -143,10 +144,10 @@ class BabelQueueArtemisJob extends Job implements PolyglotMessage
         $attempts = $this->frame['bq_attempts'] ?? null;
 
         if ($attempts !== null && $attempts !== '') {
-            return (int) $attempts;
+            return AttemptCounter::prior($attempts);
         }
 
-        return (int) ($this->envelope()['attempts'] ?? 0);
+        return AttemptCounter::prior($this->envelope()['attempts'] ?? 0);
     }
 
     /**

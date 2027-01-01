@@ -18,6 +18,7 @@ use Illuminate\Contracts\Queue\Queue as QueueContract;
 use Illuminate\Queue\Jobs\Job;
 use Illuminate\Queue\SqsQueue;
 use Mockery;
+use PHPUnit\Framework\Attributes\DataProvider;
 use RuntimeException;
 
 /**
@@ -372,6 +373,31 @@ final class DeadLetterPublisherTest extends TestCase
 
         $this->assertArrayNotHasKey('MessageGroupId', $sent);
         $this->assertArrayNotHasKey('MessageDeduplicationId', $sent);
+    }
+
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function sqsSourceQueues(): array
+    {
+        $prefix = 'https://sqs.eu-west-1.amazonaws.com/123456789012/';
+
+        return [
+            'standard' => [$prefix.'orders', 'orders'],
+            'fifo' => [$prefix.'orders.fifo', 'orders.fifo'],
+        ];
+    }
+
+    #[DataProvider('sqsSourceQueues')]
+    public function test_the_record_of_an_sqs_delivery_names_the_queue_not_its_url(string $url, string $name): void
+    {
+        foreach (['failed' => self::BODY, 'poison' => 'not json'] as $reason => $body) {
+            $sent = $this->dlqSend($url, $body, reason: $reason, delivery: ['MessageId' => 'sqs-msg-1']);
+
+            $this->assertSame($name, json_decode($sent['MessageBody'], true)['dead_letter']['original_queue'], $reason);
+            // The destination is still derived from the queue URL.
+            $this->assertStringStartsWith('https://sqs.eu-west-1.amazonaws.com/123456789012/orders-dlq', $sent['QueueUrl'], $reason);
+        }
     }
 
     private function message(string $queue, string $connection, string $body): PolyglotMessage

@@ -113,6 +113,39 @@ final class EnvelopeBody
     }
 
     /**
+     * The body with its top-level `attempts` set to $attempts, every other byte kept; an object without the member
+     * gets one at the end. A body the scanner cannot split into members is returned unchanged.
+     *
+     * The caller decides whether the body is an envelope whose counter may be rewritten.
+     */
+    public static function withAttempts(string $rawBody, int $attempts): string
+    {
+        $members = self::members($rawBody);
+        if ($members === null) {
+            return $rawBody;
+        }
+
+        $body = $rawBody;
+        $found = false;
+
+        // From the last member back, so the offsets of the ones still to edit stay true.
+        foreach (array_reverse($members) as $member) {
+            if ($member['key'] === 'attempts') {
+                $body = substr_replace($body, (string) $attempts, $member['start'], strlen($member['value']));
+                $found = true;
+            }
+        }
+
+        if ($found) {
+            return $body;
+        }
+
+        $end = strrpos($body, '}');
+
+        return substr_replace($body, ',"attempts":' . $attempts, (int) $end, 0);
+    }
+
+    /**
      * The raw `meta` value without the keys section 10 forbids; the value itself when it is not an
      * object, cannot be scanned, or holds none of them.
      */
@@ -141,7 +174,7 @@ final class EnvelopeBody
      * Split a JSON object body into its top-level members, keeping the raw text of each key and value.
      * The body is already known to be valid JSON, so the scan only has to track strings and nesting.
      *
-     * @return list<array{key: string, rawKey: string, value: string, raw: string}>|null
+     * @return list<array{key: string, rawKey: string, value: string, raw: string, start: int}>|null
      */
     private static function members(string $body): ?array
     {
@@ -175,7 +208,7 @@ final class EnvelopeBody
             }
 
             $value = substr($body, $valueStart, $valueEnd - $valueStart);
-            $members[] = ['key' => $key, 'rawKey' => $rawKey, 'value' => $value, 'raw' => $rawKey . ':' . $value];
+            $members[] = ['key' => $key, 'rawKey' => $rawKey, 'value' => $value, 'raw' => $rawKey . ':' . $value, 'start' => $valueStart];
 
             $pos = self::skipWhitespace($body, $valueEnd);
             if ($pos < $length && $body[$pos] === ',') {

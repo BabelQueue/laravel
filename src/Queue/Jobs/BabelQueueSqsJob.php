@@ -14,8 +14,8 @@ use Illuminate\Queue\Jobs\SqsJob;
  * An SQS-backed consume job for polyglot messages.
  *
  * It keeps all of {@see SqsJob}'s reservation/ack/release machinery (so retry
- * semantics and the visibility-timeout / ApproximateReceiveCount attempt counting
- * work exactly as in stock Laravel) and layers on top:
+ * semantics and the visibility timeout work exactly as in stock Laravel) and layers
+ * on top:
  *
  *   - URN / data / meta parsing of the raw JSON body (via the shared trait);
  *   - fire()/failed() routed through the {@see \BabelQueue\Consumer\BabelQueueDispatcher}
@@ -72,16 +72,24 @@ class BabelQueueSqsJob extends SqsJob implements PolyglotMessage
     }
 
     /**
-     * Attempts already made before this delivery (broker-bindings.md §3.6):
+     * Number of times this job has been attempted (this delivery included), as Laravel's worker compares it with
+     * `--tries`: {@see self::priorAttempts()} plus one. The prior count is capped so that a counter at the integer
+     * limit cannot overflow into a float.
+     */
+    public function attempts(): int
+    {
+        return min($this->priorAttempts(), PHP_INT_MAX - 1) + 1;
+    }
+
+    /**
+     * Attempts already made before this delivery (broker-bindings.md §3.5):
      * `max(body.attempts, ApproximateReceiveCount - 1)`, so a first delivery reads 0.
      *
      * The body count is never lowered by the broker's count (a runtime that republishes with
      * `attempts + 1` stays authoritative), and an absent or non-numeric `ApproximateReceiveCount`
-     * is ignored instead of raising. This differs from Laravel's {@see SqsJob::attempts()}
-     * (the raw receive count, 1-based) on `babelqueue-sqs` connections only; the standard
-     * `sqs` driver is untouched (GR-6).
+     * is ignored instead of raising. The standard `sqs` driver is untouched (GR-6).
      */
-    public function attempts(): int
+    protected function priorAttempts(): int
     {
         $body = $this->envelope()['attempts'] ?? 0;
         $fromBody = is_int($body) || (is_string($body) && ctype_digit($body)) ? (int) $body : 0;

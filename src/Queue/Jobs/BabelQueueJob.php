@@ -6,10 +6,12 @@ namespace BabelQueue\Queue\Jobs;
 
 use BabelQueue\Codec\EnvelopeCodec;
 use BabelQueue\Consumer\BabelQueueDispatcher;
+use BabelQueue\Consumer\DeadLetterPublisher;
 use BabelQueue\Consumer\DeadLetterWriteFailed;
 use BabelQueue\Contracts\PolyglotMessage;
 use BabelQueue\Exceptions\InvalidEnvelopeException;
 use BabelQueue\Queue\Concerns\ParsesPolyglotEnvelope;
+use BabelQueue\Support\AttemptCounter;
 use Illuminate\Queue\Jobs\RedisJob;
 use Throwable;
 
@@ -193,13 +195,32 @@ class BabelQueueJob extends RedisJob implements PolyglotMessage
     /**
      * Stock `RedisJob::attempts()` adds 1 to whatever `attempts` holds: a missing / null value yields 1
      * for ever (the worker's max-tries check never fires) and a string or array value throws a TypeError.
-     * A non-numeric `attempts` counts as 0 here.
+     * A non-numeric `attempts` counts as 0 here, and a number is bounded by {@see AttemptCounter}.
+     *
+     * The worker compares this with `--tries` before fire(), so a poison delivery with a counter at the limit (an
+     * infinite one included) would be failed as exhausted instead of dead-lettered as poison. Poison is never
+     * retried, so such a counter decides nothing and the delivery counts as the first.
      */
     public function attempts()
     {
         $attempts = $this->decoded['attempts'] ?? null;
 
-        return is_int($attempts) || is_float($attempts) ? (int) $attempts + 1 : 1;
+        if (! is_int($attempts) && ! is_float($attempts)) {
+            return 1;
+        }
+
+        $prior = AttemptCounter::prior($attempts);
+
+        return $prior === AttemptCounter::MAX_PRIOR && $this->takesThePoisonPath() ? 1 : $prior + 1;
+    }
+
+    /**
+     * Whether {@see fire()} quarantines this delivery. An identity-less body is poison only with the DLQ enabled.
+     */
+    private function takesThePoisonPath(): bool
+    {
+        return $this->isPoison()
+            || (! $this->hasIdentity() && $this->container->make(DeadLetterPublisher::class)->enabled());
     }
 
     /**

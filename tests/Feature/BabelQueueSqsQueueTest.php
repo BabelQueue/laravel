@@ -367,6 +367,35 @@ final class BabelQueueSqsQueueTest extends TestCase
         $this->assertTrue($job->isDeleted());
     }
 
+    /**
+     * @return array<string, array{int, ?string, int}>
+     */
+    public static function attemptCounts(): array
+    {
+        return [
+            'first delivery' => [0, '1', 1],
+            'redelivery' => [0, '3', 3],
+            'body count above the broker count' => [4, '2', 5],
+            'no receive count' => [2, null, 3],
+        ];
+    }
+
+    #[DataProvider('attemptCounts')]
+    public function test_attempts_includes_this_delivery(int $bodyAttempts, ?string $receiveCount, int $expected): void
+    {
+        $body = str_replace('"attempts":0', '"attempts":'.$bodyAttempts, self::VALID_BODY);
+
+        $sqs = Mockery::mock(SqsClient::class);
+        $sqs->shouldReceive('receiveMessage')->once()->andReturn(new Result(['Messages' => [[
+            'Body' => $body,
+            'ReceiptHandle' => 'rh-1',
+            'MessageId' => 'sqs-1',
+            'Attributes' => $receiveCount === null ? [] : ['ApproximateReceiveCount' => $receiveCount],
+        ]]]));
+
+        $this->assertSame($expected, $this->queue($sqs)->pop()?->attempts());
+    }
+
     public function test_pop_returns_null_on_an_empty_queue(): void
     {
         $sqs = Mockery::mock(SqsClient::class);

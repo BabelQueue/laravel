@@ -9,6 +9,39 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+## [1.13.2] - 2027-01-01
+
+The wire format does not change; the envelope stays at `schema_version: 1`.
+
+### Fixed
+- **`--tries=N` means N runs on `babelqueue-sqs` and `babelqueue-artemis`.** Their jobs reported 0 attempts on the
+  first delivery, and Laravel's worker counts the current delivery, so a failing handler ran N+1 times (`--tries=1` ran
+  it twice). It now runs N times, as on Redis and RabbitMQ. **Check your worker settings:** a job that relied on the
+  extra run needs a higher `--tries`.
+- A dead-letter copy of an SQS message names its source queue in `dead_letter.original_queue` (`orders`,
+  `orders.fifo`) instead of carrying the queue URL. The dead-letter queue's own name and address do not change.
+- An attempts counter at or beyond the integer limit no longer breaks a worker on `babelqueue-redis`,
+  `babelqueue-rabbitmq` and `babelqueue-artemis`: it raised a `TypeError` or a cast warning, or turned into another
+  number, instead of failing the message. Such a counter now reads as the limit (a negative or non-numeric one as 0;
+  a poison body on Redis is still dead-lettered as `poison`), and the dead-letter copy of a body with a number PHP cannot write again (`1e400`) is no longer lost.
+- On `babelqueue-artemis` the envelope's `attempts` now agrees with the `bq_attempts` header, as the Artemis binding
+  requires: a released message carried the new count in the header only. **`pushRaw()` differs:** without an `attempts`
+  option the header takes the body's own counter instead of `0`, so a body pushed with `attempts: 2` arrives as
+  already tried twice; with the option, the value is written into the envelope too. **Check a worker that listens on
+  the dead-letter queue:** the copy carries the used count, so that worker needs a `--tries` above it (a copy written
+  after `--tries=3` needs at least 3), or push the copy back with `['attempts' => 0]`.
+- A message released on `babelqueue-artemis` keeps its headers (`bq_schema_version`, `bq_source_lang`, `bq_app_id`,
+  `traceparent`, `tracestate`, `priority`, `persistent`, `expires`, message group, your own): the republished copy
+  carried only `content-type`, `bq_attempts` and `correlation-id`, so the trace context was lost and a message rejected
+  for its `bq_schema_version` reached the handler on its second delivery. Headers of the delivery itself and an earlier
+  delay are not copied. **Check messages sent with a TTL:** the copy now keeps `expires`, so a message that expires
+  while it waits for a retry is expired by the broker and does not reach `failed_jobs` or the dead-letter queue.
+
+### Changed
+- On `babelqueue-sqs` and `babelqueue-artemis`, `attempts()`, as a handler, `failed()` and your own code see it, now
+  starts at 1 instead of 0. Code that compares it with a number needs the same shift. `dead_letter.attempts` and the
+  `attempts` of the terminal drop warning follow it: after `--tries=3` the record says `3`.
+
 ## [1.13.1] - 2027-01-01
 
 The wire format does not change; the envelope stays at `schema_version: 1`.

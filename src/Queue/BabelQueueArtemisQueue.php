@@ -7,12 +7,14 @@ namespace BabelQueue\Queue;
 use BabelQueue\Codec\EnvelopeCodec;
 use BabelQueue\Contracts\ShouldQueuePolyglot;
 use BabelQueue\Queue\Jobs\BabelQueueArtemisJob;
+use BabelQueue\Support\AttemptCounter;
 use BabelQueue\Support\EnvelopeBody;
 use BabelQueue\Support\SchemaVersionGate;
 use Closure;
 use Illuminate\Contracts\Queue\Job as JobContract;
 use Illuminate\Contracts\Queue\Queue as QueueContract;
 use Illuminate\Queue\Queue;
+use Illuminate\Support\Str;
 use Stomp\StatefulStomp;
 use Stomp\Transport\Frame;
 use Stomp\Transport\Message;
@@ -37,6 +39,21 @@ use Stomp\Transport\Message;
  */
 class BabelQueueArtemisQueue extends Queue implements QueueContract
 {
+    /**
+     * MESSAGE frame headers a republish leaves behind, because they belong to one delivery and not to the message:
+     * what STOMP and the broker put there, the broker's counters and validated user, the delay of an earlier schedule,
+     * and `_AMQ_DUPL_ID` (a second send with the same value is dropped by the broker as a duplicate).
+     */
+    private const DELIVERY_HEADERS = [
+        'destination', 'destination-type', 'message-id', 'subscription', 'ack', 'redelivered', 'timestamp',
+        'content-length', 'receipt', 'transaction', 'delivery-count', 'JMSXDeliveryCount', 'JMSXUserID',
+        '_AMQ_VALIDATED_USER', '_AMQ_ROUTING_TYPE', '_AMQ_ACTUAL_EXPIRY', '_AMQ_DUPL_ID', '_AMQ_SCHED_DELIVERY',
+        'bq_delay', 'NATIVE_MESSAGE_ID',
+    ];
+
+    /** Whole header families of the same kind: connection, dead-letter origin, scheduling, AMQP conversion. */
+    private const DELIVERY_HEADER_PREFIXES = ['__AMQ_', '_AMQ_ORIG_', 'AMQ_SCHEDULED_', 'JMS_AMQP_'];
+
     /** @var Closure(): StatefulStomp */
     protected Closure $connectionFactory;
 
@@ -144,6 +161,9 @@ class BabelQueueArtemisQueue extends Queue implements QueueContract
     /**
      * Push a raw, already-encoded payload onto the queue.
      *
+     * The `bq_attempts` header and the envelope's `attempts` are written equal (broker-bindings.md §7.2, §7.5): an
+     * `attempts` option goes into both, without one the header takes the body's own counter.
+     *
      * @param  string  $payload
      * @param  string|null  $queue
      * @param  array<string, mixed>  $options
@@ -151,10 +171,19 @@ class BabelQueueArtemisQueue extends Queue implements QueueContract
      */
     public function pushRaw($payload, $queue = null, array $options = [])
     {
+        $body = (string) $payload;
+
+        if (isset($options['attempts'])) {
+            $attempts = AttemptCounter::prior($options['attempts']);
+            $body = $this->withAttempts($body, $attempts);
+        } else {
+            $attempts = $this->bodyAttempts($body);
+        }
+
         $this->send(
-            $payload,
+            $body,
             $this->getQueue($queue),
-            ['content-type' => 'application/json', 'bq_attempts' => (string) ((int) ($options['attempts'] ?? 0))],
+            ['content-type' => 'application/json', 'bq_attempts' => (string) $attempts],
             0,
         );
 
@@ -231,23 +260,25 @@ class BabelQueueArtemisQueue extends Queue implements QueueContract
     }
 
     /**
-     * Republish a released message with an incremented attempt counter (and an optional Artemis
-     * scheduled delay), preserving the trace id. Used by the job's release() so retry semantics
-     * live in one place; the caller ACKs the original delivery afterwards (at-least-once).
+     * Republish a released message with an incremented attempt counter (and an optional Artemis scheduled delay).
+     * The message keeps its own headers — the §7.3 `bq_*` properties, the trace headers, `correlation-id`, message
+     * attributes such as `priority` and `persistent`, and whatever the producer added — so the next delivery is read
+     * like this one. Used by the job's release() so retry semantics live in one place; the caller ACKs the original
+     * delivery afterwards (at-least-once).
      */
     public function republish(Frame $frame, string $queue, int $attempts, int $delaySeconds): void
     {
-        $headers = [
-            'content-type' => 'application/json',
-            'bq_attempts' => (string) $attempts,
-        ];
+        $headers = $this->messageHeaders($frame);
+        $headers['content-type'] = 'application/json';
+        $headers['bq_attempts'] = (string) $attempts;
 
-        $traceId = $frame['correlation-id'] ?? null;
-        if (is_string($traceId) && $traceId !== '') {
-            $headers['correlation-id'] = $traceId;
+        if (($headers['correlation-id'] ?? null) === '') {
+            unset($headers['correlation-id']);
         }
 
-        $this->send(EnvelopeBody::normalize((string) $frame->body), $queue, $headers, $delaySeconds * 1000);
+        $body = $this->withAttempts(EnvelopeBody::normalize((string) $frame->body), $attempts);
+
+        $this->send($body, $queue, $headers, $delaySeconds * 1000);
     }
 
     /**
@@ -306,10 +337,58 @@ class BabelQueueArtemisQueue extends Queue implements QueueContract
     }
 
     /**
+     * The envelope with its `attempts` set to $attempts. Any other body is returned as it is: one that does not decode
+     * or has no identity, a poison record, another schema version, a standard Laravel payload (it has no `meta`).
+     */
+    private function withAttempts(string $body, int $attempts): string
+    {
+        $envelope = EnvelopeCodec::decode($body, static function (): void {});
+
+        // Any producer may give these any JSON shape, and the codec hands some objects over as stdClass (`{}`).
+        $meta = $envelope['meta'] ?? null;
+        $deadLetter = $envelope['dead_letter'] ?? null;
+
+        if (! is_array($meta) || ($meta['schema_version'] ?? null) !== EnvelopeCodec::SCHEMA_VERSION
+            || (is_array($deadLetter) && ($deadLetter['reason'] ?? null) === 'poison')) {
+            return $body;
+        }
+
+        return EnvelopeBody::withAttempts($body, $attempts);
+    }
+
+    /**
+     * The frame's headers without those of the delivery itself. Names and values are as STOMP decoded them; the
+     * client escapes both again on send. A header without a value (no colon on the wire) is not a string: left out.
+     *
+     * @return array<array-key, string>
+     */
+    private function messageHeaders(Frame $frame): array
+    {
+        return array_filter(
+            $frame->getHeaders(),
+            static fn ($value, $name): bool => is_string($value)
+                && ! in_array((string) $name, self::DELIVERY_HEADERS, true)
+                && ! Str::startsWith((string) $name, self::DELIVERY_HEADER_PREFIXES),
+            ARRAY_FILTER_USE_BOTH,
+        );
+    }
+
+    /**
+     * The body's top-level `attempts` when it is a non-negative integer, else 0.
+     */
+    private function bodyAttempts(string $body): int
+    {
+        $decoded = json_decode($body, true);
+        $attempts = is_array($decoded) ? ($decoded['attempts'] ?? null) : null;
+
+        return is_int($attempts) && $attempts >= 0 ? $attempts : 0;
+    }
+
+    /**
      * Low-level send: subscribe-agnostic SEND to the queue's destination, with the Artemis native
      * scheduled-delay header when a delay is requested.
      *
-     * @param  array<string, string>  $headers
+     * @param  array<array-key, string>  $headers
      */
     protected function send(string $body, string $queue, array $headers, int $delayMs): void
     {
