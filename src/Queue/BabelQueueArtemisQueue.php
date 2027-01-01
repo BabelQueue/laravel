@@ -328,8 +328,12 @@ class BabelQueueArtemisQueue extends Queue implements QueueContract
     {
         $envelope = EnvelopeCodec::decode($body, static function (): void {});
 
-        if (($envelope['meta']['schema_version'] ?? null) !== EnvelopeCodec::SCHEMA_VERSION
-            || ($envelope['dead_letter']['reason'] ?? null) === 'poison') {
+        // Any producer may give these any JSON shape, and the codec hands some objects over as stdClass (`{}`).
+        $meta = $envelope['meta'] ?? null;
+        $deadLetter = $envelope['dead_letter'] ?? null;
+
+        if (! is_array($meta) || ($meta['schema_version'] ?? null) !== EnvelopeCodec::SCHEMA_VERSION
+            || (is_array($deadLetter) && ($deadLetter['reason'] ?? null) === 'poison')) {
             return $body;
         }
 

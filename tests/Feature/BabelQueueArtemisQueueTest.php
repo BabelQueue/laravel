@@ -341,6 +341,70 @@ final class BabelQueueArtemisQueueTest extends TestCase
         $this->assertSame(str_replace('"attempts" : 0', '"attempts" : 5', self::FRAGILE_BODY), (string) $sent->body);
     }
 
+    /**
+     * @return array<string, array{string}> shapes another producer may give `dead_letter`
+     */
+    public static function deadLetterShapes(): array
+    {
+        return [
+            'an empty object' => ['{}'],
+            'an object keyed like a list' => ['{"0":"x"}'],
+            'an empty list' => ['[]'],
+            'a list' => ['["poison"]'],
+            'a string' => ['"poison"'],
+            'a number' => ['1'],
+            'null' => ['null'],
+            'a reason that is an empty object' => ['{"reason":{}}'],
+        ];
+    }
+
+    #[DataProvider('deadLetterShapes')]
+    public function test_any_dead_letter_shape_that_is_not_a_poison_record_is_a_normal_envelope(string $shape): void
+    {
+        $body = substr(self::FRAGILE_BODY, 0, -1) . ',"dead_letter":' . $shape . '}';
+        $expected = static fn (int $attempts): string => str_replace('"attempts" : 0', '"attempts" : ' . $attempts, $body);
+
+        $released = $this->release(new Frame('MESSAGE', [], $body));
+
+        $this->assertSame('1', $released['bq_attempts']);
+        $this->assertSame($expected(1), (string) $released->body);
+
+        $pushed = $this->pushedRaw($body, ['attempts' => 5]);
+
+        $this->assertSame('5', $pushed['bq_attempts']);
+        $this->assertSame($expected(5), (string) $pushed->body);
+        $this->assertSame($body, (string) $this->pushedRaw($body)->body);
+    }
+
+    /**
+     * @return array<string, array{string}> shapes that leave no supported `meta.schema_version`
+     */
+    public static function metaShapes(): array
+    {
+        return [
+            'an empty object' => ['{}'],
+            'an object keyed like a list' => ['{"0":1}'],
+            'an empty list' => ['[]'],
+            'a string' => ['"schema_version"'],
+            'a number' => ['1'],
+            'null' => ['null'],
+            'a version that is an empty object' => ['{"schema_version":{}}'],
+        ];
+    }
+
+    #[DataProvider('metaShapes')]
+    public function test_any_other_meta_shape_is_written_back_as_it_is(string $shape): void
+    {
+        $body = '{"job":"urn:acme:a","trace_id":"t","data":{},"meta":' . $shape . ',"attempts":0}';
+
+        $released = $this->release(new Frame('MESSAGE', [], $body));
+
+        $this->assertSame('1', $released['bq_attempts']);
+        $this->assertSame($body, (string) $released->body);
+        $this->assertSame($body, (string) $this->pushedRaw($body, ['attempts' => 5])->body);
+        $this->assertSame($body, (string) $this->pushedRaw($body)->body);
+    }
+
     /** Release one frame and return the republished message. */
     private function release(Frame $frame): Message
     {
