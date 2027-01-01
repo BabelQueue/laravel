@@ -148,8 +148,8 @@ Inside a transaction the message is sent when the outermost transaction commits,
 - `push()`, `later()` and `BabelQueue::publish()` return the `meta.id` of a polyglot job at once, before anything is
   sent. If the transaction is rolled back, no message with that id ever exists, so do not treat the id as proof of
   delivery.
-- A delay the broker cannot honour (more than 900 seconds on SQS, any per-message delay on SQS FIFO, any delay on a
-  RabbitMQ exchange that is not `x-delayed-message`) is rejected by the dispatch call itself, not at the commit.
+- A delay the broker cannot honour (for a polyglot job, more than 900 seconds on SQS or any per-message delay on SQS
+  FIFO; for any job, a delay on a RabbitMQ exchange that is not `x-delayed-message`) is rejected by the dispatch call itself, not at the commit.
 - Dead-letter copies are sent immediately.
 
 ### SQS FIFO queues

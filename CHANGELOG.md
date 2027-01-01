@@ -9,6 +9,8 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+## [1.13.1] - 2027-01-01
+
 The wire format does not change; the envelope stays at `schema_version: 1`.
 
 ### Fixed
@@ -16,8 +18,8 @@ The wire format does not change; the envelope stays at `schema_version: 1`.
   `afterCommit` property were ignored by `push()` of a polyglot job on `babelqueue-redis`, by `push()` / `later()` of a
   polyglot job on `babelqueue-sqs`, and by every job, standard ones included, on `babelqueue-rabbitmq` and
   `babelqueue-artemis` (which never read `after_commit`). Such a message could be sent although the transaction was
-  rolled back. **Check your config:** a RabbitMQ or Artemis connection that already has `after_commit => true` now
-  waits for the commit.
+  rolled back. **Check your config:** wherever `after_commit => true` is already set, these dispatches now
+  wait for the commit; on RabbitMQ and Artemis that includes standard jobs.
 - A polyglot `push()` / `later()` held for the commit returns `meta.id` (delayed dispatch on `babelqueue-redis`
   returned `null`, so `BabelQueue::later()` returned an empty string). A rolled back transaction never sends the
   message with that id.
