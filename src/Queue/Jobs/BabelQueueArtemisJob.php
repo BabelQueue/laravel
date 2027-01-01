@@ -100,11 +100,12 @@ class BabelQueueArtemisJob extends Job implements PolyglotMessage
      *
      * The attempts made before this delivery are `max(body.attempts, delivery-count)` (broker-bindings.md §7.5),
      * where the AMQP `delivery-count` is 0-based (0 on a first delivery) and maps directly, with no -1, so the count
-     * a runtime recorded on republish is never lowered by the broker's own count.
+     * a runtime recorded on republish is never lowered by the broker's own count. The prior count is capped so that
+     * a counter at the integer limit cannot overflow into a float.
      */
     public function attempts(): int
     {
-        return max($this->priorAttempts(), $this->deliveryCount()) + 1;
+        return min(max($this->priorAttempts(), $this->deliveryCount()), PHP_INT_MAX - 1) + 1;
     }
 
     /**

@@ -115,6 +115,46 @@ final class WorkerTriesTest extends TestCase
         $this->assertFalse($this->pending);
     }
 
+    /**
+     * @return array<string, array{string, string, array<string, string>}> driver, body `attempts` literal, frame headers
+     */
+    public static function countersAtTheIntegerLimit(): array
+    {
+        $max = (string) PHP_INT_MAX;
+        $beyond = '99999999999999999999';
+
+        return [
+            'sqs, body integer' => ['sqs', $max, []],
+            'sqs, body string above the limit' => ['sqs', '"' . $beyond . '"', []],
+            'artemis, body integer' => ['artemis', $max, []],
+            'artemis, body string above the limit' => ['artemis', '"' . $beyond . '"', []],
+            'artemis, bq_attempts header' => ['artemis', '0', ['bq_attempts' => $max]],
+            'artemis, bq_attempts header above the limit' => ['artemis', '0', ['bq_attempts' => $beyond]],
+            'artemis, delivery-count header' => ['artemis', '0', ['delivery-count' => $max]],
+        ];
+    }
+
+    /**
+     * The count of this delivery must not overflow into a float: the TypeError would leave the message neither
+     * failed nor released, to be redelivered for ever.
+     *
+     * @param  array<string, string>  $headers
+     */
+    #[DataProvider('countersAtTheIntegerLimit')]
+    public function test_a_counter_at_the_integer_limit_is_failed_at_once(string $driver, string $attempts, array $headers): void
+    {
+        $body = str_replace('"attempts":0', '"attempts":' . $attempts, self::BODY);
+        $this->connect($driver === 'sqs' ? $this->sqsQueue(body: $body) : $this->artemisQueue(body: $body, headers: $headers));
+
+        $this->work(1);
+
+        $this->assertSame([], AlwaysFailingOrderHandler::$attempts);
+        $this->assertSame(1, $this->failedEvents);
+        $this->assertFalse($this->pending);
+        $this->assertCount(1, $this->deadLetters);
+        $this->assertSame(PHP_INT_MAX, json_decode($this->deadLetters[0], true)['dead_letter']['attempts']);
+    }
+
     private function work(int $tries): void
     {
         /** @var Worker $worker */
@@ -143,14 +183,14 @@ final class WorkerTriesTest extends TestCase
         config(['queue.connections.bq-tries' => ['driver' => 'bq-tries-fake']]);
     }
 
-    private function sqsQueue(int $previousReceives = 0): BabelQueueSqsQueue
+    private function sqsQueue(int $previousReceives = 0, string $body = self::BODY): BabelQueueSqsQueue
     {
         $receives = $previousReceives;
 
         $sqs = Mockery::mock(SqsClient::class);
-        $sqs->shouldReceive('receiveMessage')->andReturnUsing(function () use (&$receives): Result {
+        $sqs->shouldReceive('receiveMessage')->andReturnUsing(function () use (&$receives, $body): Result {
             return new Result(['Messages' => $this->pending ? [[
-                'Body' => self::BODY,
+                'Body' => $body,
                 'ReceiptHandle' => 'rh-' . ++$receives,
                 'MessageId' => 'sqs-1',
                 'Attributes' => ['ApproximateReceiveCount' => (string) $receives],
@@ -170,9 +210,12 @@ final class WorkerTriesTest extends TestCase
         return new BabelQueueSqsQueue($sqs, 'orders', self::PREFIX, '', null);
     }
 
-    private function artemisQueue(int $deliveryCount = 0): BabelQueueArtemisQueue
+    /**
+     * @param  array<string, string>  $headers
+     */
+    private function artemisQueue(int $deliveryCount = 0, string $body = self::BODY, array $headers = []): BabelQueueArtemisQueue
     {
-        $frames = [new Frame('MESSAGE', ['message-id' => 'stomp-1', 'delivery-count' => (string) $deliveryCount], self::BODY)];
+        $frames = [new Frame('MESSAGE', $headers + ['message-id' => 'stomp-1', 'delivery-count' => (string) $deliveryCount], $body)];
         $unacked = 0;
 
         $stomp = Mockery::mock(StatefulStomp::class);

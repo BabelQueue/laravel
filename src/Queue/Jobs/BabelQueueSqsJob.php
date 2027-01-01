@@ -73,11 +73,12 @@ class BabelQueueSqsJob extends SqsJob implements PolyglotMessage
 
     /**
      * Number of times this job has been attempted (this delivery included), as Laravel's worker compares it with
-     * `--tries`: {@see self::priorAttempts()} plus one.
+     * `--tries`: {@see self::priorAttempts()} plus one. The prior count is capped so that a counter at the integer
+     * limit cannot overflow into a float.
      */
     public function attempts(): int
     {
-        return $this->priorAttempts() + 1;
+        return min($this->priorAttempts(), PHP_INT_MAX - 1) + 1;
     }
 
     /**

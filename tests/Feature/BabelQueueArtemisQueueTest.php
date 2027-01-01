@@ -163,6 +163,31 @@ final class BabelQueueArtemisQueueTest extends TestCase
         $this->assertSame('trace-1', $captured['correlation-id']); // trace id preserved across retry
     }
 
+    /** With unlimited tries a counter at the limit is released: the written value stays an integer. */
+    public function test_release_of_a_counter_at_the_integer_limit_writes_an_integer(): void
+    {
+        $body = EnvelopeCodec::encode(EnvelopeCodec::fromJob(new ArtemisOrderJob(), 'orders'));
+        $frame = new Frame('MESSAGE', ['bq_attempts' => (string) PHP_INT_MAX], $body);
+
+        $captured = null;
+        $stomp = Mockery::mock(StatefulStomp::class);
+        $stomp->shouldReceive('subscribe')->once();
+        $stomp->shouldReceive('read')->once()->andReturn($frame);
+        $stomp->shouldReceive('send')->once()->with(
+            'orders',
+            Mockery::on(function (Message $m) use (&$captured): bool {
+                $captured = $m;
+
+                return true;
+            }),
+        );
+        $stomp->shouldReceive('ack')->once()->with($frame);
+
+        $this->makeQueue($stomp)->pop('orders')->release();
+
+        $this->assertSame((string) PHP_INT_MAX, $captured['bq_attempts']);
+    }
+
     public function test_release_republishes_the_body_without_rewriting_it(): void
     {
         $body = '{"job":"urn:babel:orders:created","trace_id":"trace-1","data":{"filters":{},"big":12345678901234567890},'
