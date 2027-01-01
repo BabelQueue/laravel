@@ -63,6 +63,7 @@ class BabelQueueArtemisQueue extends Queue implements QueueContract
     {
         $this->connectionFactory = $connectionFactory;
         $this->default = (string) ($config['queue'] ?? 'default');
+        $this->dispatchAfterCommit = (bool) ($config['after_commit'] ?? false);
         $this->destinationPrefix = (string) ($config['destination_prefix'] ?? '');
     }
 
@@ -122,15 +123,22 @@ class BabelQueueArtemisQueue extends Queue implements QueueContract
      * @param  \BabelQueue\Contracts\ShouldQueuePolyglot|object|string  $job
      * @param  mixed  $data
      * @param  string|null  $queue
-     * @return string|null The published message id (meta.id) for polyglot jobs.
+     * @return string|null The meta.id of a polyglot job, also when the send waits for the commit (a rolled back
+     *                     transaction never publishes it). A standard Laravel payload carries no id: null.
      */
     public function push($job, $data = '', $queue = null)
     {
         if ($job instanceof ShouldQueuePolyglot) {
-            return $this->enqueuePolyglot($job, $queue, 0);
+            return $this->enqueuePolyglot($job, $queue);
         }
 
-        return $this->pushRaw($this->createPayload($job, $this->getQueue($queue), $data), $queue);
+        return $this->enqueueUsing(
+            $job,
+            $this->createPayload($job, $this->getQueue($queue), $data),
+            $queue,
+            null,
+            fn ($payload, $queue) => $this->pushRaw($payload, $queue),
+        );
     }
 
     /**
@@ -164,16 +172,26 @@ class BabelQueueArtemisQueue extends Queue implements QueueContract
      */
     public function later($delay, $job, $data = '', $queue = null)
     {
-        $delayMs = $this->secondsUntil($delay) * 1000;
-
         if ($job instanceof ShouldQueuePolyglot) {
-            return $this->enqueuePolyglot($job, $queue, $delayMs);
+            return $this->enqueuePolyglot($job, $queue, $delay);
         }
 
-        $payload = $this->createPayload($job, $this->getQueue($queue), $data);
-        $this->send($payload, $this->getQueue($queue), ['content-type' => 'application/json'], $delayMs);
+        return $this->enqueueUsing(
+            $job,
+            $this->createPayload($job, $this->getQueue($queue), $data),
+            $queue,
+            $delay,
+            function ($payload, $queue, $delay) {
+                $this->send(
+                    $payload,
+                    $this->getQueue($queue),
+                    ['content-type' => 'application/json'],
+                    $this->secondsUntil($delay) * 1000,
+                );
 
-        return $this->extractId($payload);
+                return $this->extractId($payload);
+            },
+        );
     }
 
     /**
@@ -243,12 +261,14 @@ class BabelQueueArtemisQueue extends Queue implements QueueContract
     }
 
     /**
-     * Build and send the strict polyglot envelope for a job.
+     * Build and send the strict polyglot envelope for a job, after the commit when the job or the connection
+     * asks for `after_commit`.
      *
      * @param  string|null  $queue
+     * @param  \DateTimeInterface|\DateInterval|int|null  $delay
      * @return string The sent message id (meta.id).
      */
-    protected function enqueuePolyglot(ShouldQueuePolyglot $job, $queue, int $delayMs): string
+    protected function enqueuePolyglot(ShouldQueuePolyglot $job, $queue, $delay = null): string
     {
         $resolved = $this->getQueue($queue);
         $payload = EnvelopeCodec::fromJob($job, $resolved);
@@ -267,9 +287,22 @@ class BabelQueueArtemisQueue extends Queue implements QueueContract
             $headers['correlation-id'] = (string) $payload['trace_id'];
         }
 
-        $this->send(EnvelopeCodec::encode($payload), $resolved, $headers, $delayMs);
+        $id = $payload['meta']['id'];
 
-        return $payload['meta']['id'];
+        $this->enqueueUsing(
+            $job,
+            EnvelopeCodec::encode($payload),
+            $queue,
+            $delay,
+            function ($body, $queue, $delay) use ($headers, $id) {
+                $delayMs = $delay === null ? 0 : $this->secondsUntil($delay) * 1000;
+                $this->send($body, $this->getQueue($queue), $headers, $delayMs);
+
+                return $id;
+            },
+        );
+
+        return $id;
     }
 
     /**

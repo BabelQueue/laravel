@@ -67,6 +67,7 @@ class BabelQueueRabbitQueue extends Queue implements QueueContract
         $this->connectionFactory = $connectionFactory;
         $this->connectionConfig = $config;
         $this->default = (string) ($config['queue'] ?? 'default');
+        $this->dispatchAfterCommit = (bool) ($config['after_commit'] ?? false);
         $this->exchange = (string) ($config['exchange'] ?? '');
         $this->exchangeType = (string) ($config['exchange_type'] ?? 'direct');
     }
@@ -135,15 +136,22 @@ class BabelQueueRabbitQueue extends Queue implements QueueContract
      * @param  \BabelQueue\Contracts\ShouldQueuePolyglot|object|string  $job
      * @param  mixed  $data
      * @param  string|null  $queue
-     * @return string|null The published message id.
+     * @return string|null The meta.id of a polyglot job, also when the send waits for the commit (a rolled back
+     *                     transaction never publishes it). A standard Laravel payload carries no id: null.
      */
     public function push($job, $data = '', $queue = null)
     {
         if ($job instanceof ShouldQueuePolyglot) {
-            return $this->enqueuePolyglot($job, $queue, 0);
+            return $this->enqueuePolyglot($job, $queue);
         }
 
-        return $this->pushRaw($this->createPayload($job, $this->getQueue($queue), $data), $queue);
+        return $this->enqueueUsing(
+            $job,
+            $this->createPayload($job, $this->getQueue($queue), $data),
+            $queue,
+            null,
+            fn ($payload, $queue) => $this->pushRaw($payload, $queue),
+        );
     }
 
     /**
@@ -170,17 +178,26 @@ class BabelQueueRabbitQueue extends Queue implements QueueContract
      */
     public function later($delay, $job, $data = '', $queue = null)
     {
-        $delayMs = $this->secondsUntil($delay) * 1000;
-
-        if ($job instanceof ShouldQueuePolyglot) {
-            return $this->enqueuePolyglot($job, $queue, $delayMs);
+        // An exchange that cannot delay is reported by this call, not at the commit.
+        if ($this->secondsUntil($delay) > 0) {
+            $this->assertDelaySupported();
         }
 
-        return $this->enqueueRaw(
+        if ($job instanceof ShouldQueuePolyglot) {
+            return $this->enqueuePolyglot($job, $queue, $delay);
+        }
+
+        return $this->enqueueUsing(
+            $job,
             $this->createPayload($job, $this->getQueue($queue), $data),
-            $this->getQueue($queue),
-            0,
-            $delayMs,
+            $queue,
+            $delay,
+            fn ($payload, $queue, $delay) => $this->enqueueRaw(
+                $payload,
+                $this->getQueue($queue),
+                0,
+                $this->secondsUntil($delay) * 1000,
+            ),
         );
     }
 
@@ -251,43 +268,57 @@ class BabelQueueRabbitQueue extends Queue implements QueueContract
     }
 
     /**
-     * Build and publish the strict polyglot envelope for a job.
+     * Build and publish the strict polyglot envelope for a job, after the commit when the job or the connection
+     * asks for `after_commit`.
      *
      * @param  string|null  $queue
+     * @param  \DateTimeInterface|\DateInterval|int|null  $delay
      * @return string The published message id (meta.id).
      */
-    protected function enqueuePolyglot(ShouldQueuePolyglot $job, $queue, int $delayMs): string
+    protected function enqueuePolyglot(ShouldQueuePolyglot $job, $queue, $delay = null): string
     {
         $resolved = $this->getQueue($queue);
         $payload = EnvelopeCodec::fromJob($job, $resolved);
 
-        $this->publish(
+        $id = $payload['meta']['id'];
+
+        $this->enqueueUsing(
+            $job,
             EnvelopeCodec::encode($payload),
-            $resolved,
-            [
-                'content_type' => 'application/json',
-                'content_encoding' => 'utf-8',
-                'delivery_mode' => AMQPMessage::DELIVERY_MODE_PERSISTENT,
-                'message_id' => $payload['meta']['id'],
-                // AMQP "correlation_id" carries the cross-service trace_id, so a
-                // consumer can correlate without decoding the body. republish()
-                // copies message properties verbatim, so it survives retries.
-                'correlation_id' => $payload['trace_id'],
-                'timestamp' => intdiv($payload['meta']['created_at'], 1000),
-                // AMQP "type" carries the message URN (never a PHP class name),
-                // so consumers can route purely on properties.type.
-                'type' => $payload['job'],
-                'app_id' => 'babelqueue',
-            ],
-            [
-                'x-schema-version' => EnvelopeCodec::SCHEMA_VERSION,
-                'x-source-lang' => EnvelopeCodec::SOURCE_LANG,
-                'x-attempts' => $payload['attempts'],
-            ],
-            $delayMs,
+            $queue,
+            $delay,
+            function ($body, $queue, $delay) use ($payload, $id) {
+                $this->publish(
+                    $body,
+                    $this->getQueue($queue),
+                    [
+                        'content_type' => 'application/json',
+                        'content_encoding' => 'utf-8',
+                        'delivery_mode' => AMQPMessage::DELIVERY_MODE_PERSISTENT,
+                        'message_id' => $id,
+                        // AMQP "correlation_id" carries the cross-service trace_id, so a
+                        // consumer can correlate without decoding the body. republish()
+                        // copies message properties verbatim, so it survives retries.
+                        'correlation_id' => $payload['trace_id'],
+                        'timestamp' => intdiv($payload['meta']['created_at'], 1000),
+                        // AMQP "type" carries the message URN (never a PHP class name),
+                        // so consumers can route purely on properties.type.
+                        'type' => $payload['job'],
+                        'app_id' => 'babelqueue',
+                    ],
+                    [
+                        'x-schema-version' => EnvelopeCodec::SCHEMA_VERSION,
+                        'x-source-lang' => EnvelopeCodec::SOURCE_LANG,
+                        'x-attempts' => $payload['attempts'],
+                    ],
+                    $delay === null ? 0 : $this->secondsUntil($delay) * 1000,
+                );
+
+                return $id;
+            },
         );
 
-        return $payload['meta']['id'];
+        return $id;
     }
 
     /**

@@ -39,7 +39,8 @@ class BabelQueueSqsQueue extends SqsQueue
      * @param  \BabelQueue\Contracts\ShouldQueuePolyglot|object|string  $job
      * @param  mixed  $data
      * @param  string|null  $queue
-     * @return mixed
+     * @return mixed For a polyglot job, the message id (meta.id), also when the send waits for the commit; a
+     *               transaction that is rolled back never sends the message with that id.
      */
     public function push($job, $data = '', $queue = null)
     {
@@ -54,14 +55,15 @@ class BabelQueueSqsQueue extends SqsQueue
      * Push a job after a delay. A polyglot job is sent as the strict envelope with `DelaySeconds`
      * (§3.4); a delay SQS cannot honour is rejected with a {@see BabelQueueException} and never
      * silently dropped or truncated: more than {@see self::MAX_DELAY_SECONDS} seconds on any queue, or
-     * any per-message delay on a FIFO queue (`.fifo`, which supports only a queue-level delay).
+     * any per-message delay on a FIFO queue (`.fifo`, which supports only a queue-level delay). The
+     * rejection is thrown by this call, even when the send itself waits for the commit (`after_commit`).
      * Standard Laravel jobs pass straight through to the parent.
      *
      * @param  \DateTimeInterface|\DateInterval|int  $delay
      * @param  \BabelQueue\Contracts\ShouldQueuePolyglot|object|string  $job
      * @param  mixed  $data
      * @param  string|null  $queue
-     * @return mixed
+     * @return mixed For a polyglot job, the message id (meta.id), also when the send waits for the commit.
      */
     public function later($delay, $job, $data = '', $queue = null)
     {
@@ -86,10 +88,22 @@ class BabelQueueSqsQueue extends SqsQueue
         }
 
         $payload = EnvelopeCodec::fromJob($job, $resolved);
+        $id = $payload['meta']['id'];
 
-        $this->pushRaw(EnvelopeCodec::encode($payload), $queue, ['DelaySeconds' => $seconds]);
+        $this->enqueueUsing(
+            $job,
+            EnvelopeCodec::encode($payload),
+            $queue,
+            $delay,
+            function ($body, $queue, $delay) use ($id) {
+                // Read again at send time: a DateTimeInterface delay has shrunk while waiting for the commit.
+                $this->pushRaw($body, $queue, ['DelaySeconds' => $this->secondsUntil($delay)]);
 
-        return $payload['meta']['id'];
+                return $id;
+            },
+        );
+
+        return $id;
     }
 
     /**
@@ -176,15 +190,28 @@ class BabelQueueSqsQueue extends SqsQueue
     }
 
     /**
-     * Encode a polyglot job as the canonical envelope and send it; returns meta.id.
+     * Encode a polyglot job as the canonical envelope and send it, after the commit when the job or the
+     * connection asks for `after_commit`; returns meta.id.
      */
     protected function pushPolyglot(ShouldQueuePolyglot $job, ?string $queue): string
     {
         $payload = EnvelopeCodec::fromJob($job, $queue ?? $this->default);
 
-        $this->pushRaw(EnvelopeCodec::encode($payload), $queue);
+        $id = $payload['meta']['id'];
 
-        return $payload['meta']['id'];
+        $this->enqueueUsing(
+            $job,
+            EnvelopeCodec::encode($payload),
+            $queue,
+            null,
+            function ($body, $queue) use ($id) {
+                $this->pushRaw($body, $queue);
+
+                return $id;
+            },
+        );
+
+        return $id;
     }
 
     /**

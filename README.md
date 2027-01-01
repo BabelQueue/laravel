@@ -129,6 +129,29 @@ Continuing a trace from a handler? Implement `BabelQueue\Contracts\HasTraceId` o
 the downstream job (or pass the `traceId` argument) and the inbound `trace_id`
 is forwarded instead of a new one being minted.
 
+### Dispatching after a database transaction commits
+
+All four drivers honour Laravel's `after_commit` connection setting, `ShouldQueueAfterCommit` and the job's
+`afterCommit` property (`->afterCommit()` / `->beforeCommit()`), for `push` and for delayed dispatch:
+
+```php
+'bq-rabbit' => [
+    'driver'       => 'babelqueue-rabbitmq',
+    // ...
+    'after_commit' => true,
+],
+```
+
+Inside a transaction the message is sent when the outermost transaction commits, and not at all if it is rolled back.
+
+- The envelope is built when you dispatch, so `meta.id`, `trace_id` and `created_at` are those of that moment.
+- `push()`, `later()` and `BabelQueue::publish()` return the `meta.id` of a polyglot job at once, before anything is
+  sent. If the transaction is rolled back, no message with that id ever exists, so do not treat the id as proof of
+  delivery.
+- A delay the broker cannot honour (more than 900 seconds on SQS, any per-message delay on SQS FIFO, any delay on a
+  RabbitMQ exchange that is not `x-delayed-message`) is rejected by the dispatch call itself, not at the commit.
+- Dead-letter copies are sent immediately.
+
 ## Consuming messages
 
 Map URNs to handlers in `config/babelqueue.php`:

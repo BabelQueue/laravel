@@ -51,7 +51,8 @@ class BabelQueueRedisQueue extends RedisQueue
      * @param  \BabelQueue\Contracts\ShouldQueuePolyglot|object|string  $job
      * @param  mixed  $data
      * @param  string|null  $queue
-     * @return mixed
+     * @return mixed For a polyglot job, the message id (meta.id), also when the send waits for the commit; a
+     *               transaction that is rolled back never sends the message with that id.
      */
     public function push($job, $data = '', $queue = null)
     {
@@ -71,7 +72,7 @@ class BabelQueueRedisQueue extends RedisQueue
      * @param  \BabelQueue\Contracts\ShouldQueuePolyglot|object|string  $job
      * @param  mixed  $data
      * @param  string|null  $queue
-     * @return mixed For a polyglot job, the message id (meta.id).
+     * @return mixed For a polyglot job, the message id (meta.id), also when the send waits for the commit.
      */
     public function later($delay, $job, $data = '', $queue = null)
     {
@@ -82,7 +83,7 @@ class BabelQueueRedisQueue extends RedisQueue
         $payload = EnvelopeCodec::fromJob($job, $queue ?? $this->default);
         $id = $payload['meta']['id'];
 
-        return $this->enqueueUsing(
+        $this->enqueueUsing(
             $job,
             EnvelopeCodec::encode($payload),
             $queue,
@@ -93,6 +94,9 @@ class BabelQueueRedisQueue extends RedisQueue
                 return $id;
             },
         );
+
+        // Not enqueueUsing()'s result: it is null for a send held until the commit.
+        return $id;
     }
 
     /**
@@ -525,7 +529,9 @@ LUA;
     }
 
     /**
-     * Encode a polyglot job as JSON and push the raw envelope onto Redis.
+     * Encode a polyglot job as JSON and push the raw envelope onto Redis, after the commit when the job or the
+     * connection asks for `after_commit`. The envelope is built now, so meta.id, trace_id and created_at are those
+     * of this call.
      *
      * @param  string|null  $queue  Logical queue name, or null for the default.
      * @return string The generated message id (meta.id).
@@ -534,8 +540,20 @@ LUA;
     {
         $payload = EnvelopeCodec::fromJob($job, $queue ?? $this->default);
 
-        $this->pushRaw(EnvelopeCodec::encode($payload), $queue);
+        $id = $payload['meta']['id'];
 
-        return $payload['meta']['id'];
+        $this->enqueueUsing(
+            $job,
+            EnvelopeCodec::encode($payload),
+            $queue,
+            null,
+            function ($body, $queue) use ($id) {
+                $this->pushRaw($body, $queue);
+
+                return $id;
+            },
+        );
+
+        return $id;
     }
 }

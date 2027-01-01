@@ -9,6 +9,23 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+The wire format does not change; the envelope stays at `schema_version: 1`.
+
+### Fixed
+- **`after_commit` is honoured by all four drivers.** The connection setting, `ShouldQueueAfterCommit` and the job's
+  `afterCommit` property were ignored by `push()` of a polyglot job on `babelqueue-redis`, by `push()` / `later()` of a
+  polyglot job on `babelqueue-sqs`, and by every job, standard ones included, on `babelqueue-rabbitmq` and
+  `babelqueue-artemis` (which never read `after_commit`). Such a message could be sent although the transaction was
+  rolled back. **Check your config:** a RabbitMQ or Artemis connection that already has `after_commit => true` now
+  waits for the commit.
+- A polyglot `push()` / `later()` held for the commit returns `meta.id` (delayed dispatch on `babelqueue-redis`
+  returned `null`, so `BabelQueue::later()` returned an empty string). A rolled back transaction never sends the
+  message with that id.
+
+### Changed
+- These paths now raise Laravel's `JobQueueing` / `JobQueued` events, as delayed dispatch on `babelqueue-redis` and the
+  stock drivers already do. For a polyglot job `payload()` is the envelope (no Laravel `uuid` or `displayName`).
+
 ## [1.13.0] - 2026-12-29
 
 MINOR: Laravel 13 support. The wire format does not change; the envelope stays at `schema_version: 1`.

@@ -166,12 +166,48 @@ final class BabelQueueRedisQueueTest extends TestCase
         $queue = $this->app['queue']->connection('bqredis_after_commit');
         $name = (string) config('queue.connections.bqredis_after_commit.queue');
 
-        DB::transaction(function () use ($queue, $name): void {
-            $queue->later(60, new RedisOrderJob());
+        $id = DB::transaction(function () use ($queue, $name): mixed {
+            $id = $queue->later(60, new RedisOrderJob());
             $this->assertCount(0, $this->delayedMembers($name));
+
+            return $id;
         });
 
         $this->assertCount(1, $this->delayedMembers($name));
+        $this->assertSame(json_decode((string) array_key_first($this->delayedMembers($name)), true)['meta']['id'], $id);
+    }
+
+    public function test_a_pushed_polyglot_job_waits_for_the_transaction_to_commit(): void
+    {
+        $this->queue();
+        $queue = $this->app['queue']->connection('bqredis_after_commit');
+        $name = (string) config('queue.connections.bqredis_after_commit.queue');
+
+        $id = DB::transaction(function () use ($queue, $name): mixed {
+            $id = $queue->push(new RedisOrderJob());
+            $this->assertSame(0, $this->readyLength($name));
+
+            return $id;
+        });
+
+        $this->assertSame(1, $this->readyLength($name));
+        $body = (string) $this->app['redis']->connection('bqtest')->lindex('queues:' . $name, 0);
+        $this->assertSame(json_decode($body, true)['meta']['id'], $id);
+    }
+
+    public function test_a_rolled_back_transaction_writes_nothing_to_redis(): void
+    {
+        $this->queue();
+        $queue = $this->app['queue']->connection('bqredis_after_commit');
+        $name = (string) config('queue.connections.bqredis_after_commit.queue');
+
+        DB::beginTransaction();
+        $queue->push(new RedisOrderJob());
+        $queue->later(60, new RedisOrderJob());
+        DB::rollBack();
+
+        $this->assertSame(0, $this->readyLength($name));
+        $this->assertCount(0, $this->delayedMembers($name));
     }
 
     /** @return array<string, mixed> delayed body => score */
