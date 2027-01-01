@@ -7,6 +7,7 @@ namespace BabelQueue\Queue;
 use BabelQueue\Codec\EnvelopeCodec;
 use BabelQueue\Contracts\ShouldQueuePolyglot;
 use BabelQueue\Exceptions\BabelQueueException;
+use BabelQueue\Queue\Concerns\PublishesPolyglotBatches;
 use BabelQueue\Queue\Jobs\BabelQueueSqsJob;
 use BabelQueue\Support\SchemaVersionGate;
 use Illuminate\Queue\SqsQueue;
@@ -29,6 +30,8 @@ use Illuminate\Queue\SqsQueue;
  */
 class BabelQueueSqsQueue extends SqsQueue
 {
+    use PublishesPolyglotBatches;
+
     /** The SQS `DelaySeconds` ceiling (§3.4). */
     public const MAX_DELAY_SECONDS = 900;
 
@@ -87,6 +90,27 @@ class BabelQueueSqsQueue extends SqsQueue
         $this->pushRaw(EnvelopeCodec::encode($payload), $queue, ['DelaySeconds' => $seconds]);
 
         return $payload['meta']['id'];
+    }
+
+    /**
+     * Push an array of jobs. Later Laravel 13 releases build the `SendMessageBatch` entries from their own
+     * payloads, which would send a polyglot job PHP-serialized and without the §3 MessageAttributes, so a batch
+     * holding one is sent job by job. Any other batch is Laravel's own.
+     *
+     * @param  array<array-key, mixed>  $jobs
+     * @param  mixed  $data
+     * @param  string|null  $queue
+     * @return void
+     */
+    public function bulk($jobs, $data = '', $queue = null)
+    {
+        if (! $this->containsPolyglot((array) $jobs)) {
+            parent::bulk($jobs, $data, $queue);
+
+            return;
+        }
+
+        $this->pushOneByOne((array) $jobs, $data, $queue);
     }
 
     /**

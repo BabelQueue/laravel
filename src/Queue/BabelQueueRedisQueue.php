@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace BabelQueue\Queue;
 
 use BabelQueue\Contracts\ShouldQueuePolyglot;
+use BabelQueue\Queue\Concerns\PublishesPolyglotBatches;
 use BabelQueue\Queue\Jobs\BabelQueueJob;
 use BabelQueue\Codec\EnvelopeCodec;
 use Illuminate\Contracts\Queue\Job as JobContract;
@@ -32,6 +33,8 @@ use Illuminate\Redis\Connections\PhpRedisConnection;
  */
 class BabelQueueRedisQueue extends RedisQueue
 {
+    use PublishesPolyglotBatches;
+
     /**
      * The `[raw, reserved]` pair of the last successful reserve, see {@see pop()}.
      *
@@ -57,6 +60,73 @@ class BabelQueueRedisQueue extends RedisQueue
         }
 
         return parent::push($job, $data, $queue);
+    }
+
+    /**
+     * Push a job after a delay. A polyglot job goes onto the delayed set as the canonical envelope (the parent
+     * would write it as a PHP-serialized Laravel payload); `after_commit` and the queueing events apply as they
+     * do to a delayed Laravel job. Standard jobs pass straight through to the parent.
+     *
+     * @param  \DateTimeInterface|\DateInterval|int  $delay
+     * @param  \BabelQueue\Contracts\ShouldQueuePolyglot|object|string  $job
+     * @param  mixed  $data
+     * @param  string|null  $queue
+     * @return mixed For a polyglot job, the message id (meta.id).
+     */
+    public function later($delay, $job, $data = '', $queue = null)
+    {
+        if (! $job instanceof ShouldQueuePolyglot) {
+            return parent::later($delay, $job, $data, $queue);
+        }
+
+        $payload = EnvelopeCodec::fromJob($job, $queue ?? $this->default);
+        $id = $payload['meta']['id'];
+
+        return $this->enqueueUsing(
+            $job,
+            EnvelopeCodec::encode($payload),
+            $queue,
+            $delay,
+            function ($body, $queue, $delay) use ($id) {
+                $this->laterRaw($delay, $body, $queue);
+
+                return $id;
+            },
+        );
+    }
+
+    /**
+     * The Redis key of a queue: the name as given, on a cluster connection too.
+     *
+     * Laravel 13 wraps an untagged name in a hash tag on Redis Cluster (`queues:{name}`), a key the other SDKs
+     * do not read; broker-bindings.md section 1.5 says braces are neither added nor removed. Earlier Laravel
+     * versions have no such method and never call it.
+     *
+     * @param  string|null  $queue
+     */
+    protected function getQueueRedisKey($queue = null): string
+    {
+        return $this->getQueue($queue);
+    }
+
+    /**
+     * Laravel 13 bulk-pushes on a phpredis cluster connection without calling {@see push()}, which would send a
+     * polyglot job as a PHP-serialized Laravel payload. A batch holding one is pushed job by job instead.
+     *
+     * @param  array<array-key, mixed>  $jobs
+     * @param  mixed  $data
+     * @param  string|null  $queue
+     * @return void
+     */
+    protected function bulkOnClusterConnection($jobs, $data = '', $queue = null)
+    {
+        if (! $this->containsPolyglot((array) $jobs)) {
+            parent::bulkOnClusterConnection($jobs, $data, $queue);
+
+            return;
+        }
+
+        $this->pushOneByOne((array) $jobs, $data, $queue);
     }
 
     /**
@@ -118,7 +188,7 @@ class BabelQueueRedisQueue extends RedisQueue
     /**
      * Retrieve the next job from the queue, reserving it with the hardened pop script.
      *
-     * Mirrors {@see RedisQueue::retrieveNextJob()} (Laravel 11/12) apart from the script.
+     * Mirrors {@see RedisQueue::retrieveNextJob()} (Laravel 11/12/13) apart from the script.
      *
      * @param  string  $queue
      * @param  bool  $block

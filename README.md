@@ -4,6 +4,8 @@
 [![Packagist](https://img.shields.io/packagist/v/babelqueue/laravel.svg)](https://packagist.org/packages/babelqueue/laravel)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
+BabelQueue is an open-source, broker-agnostic message standard and SDK family that lets PHP (Laravel, Symfony), Python, Go, Node.js, Java and .NET services, plus Rust in a 0.x preview, exchange queue jobs over one strict, versioned JSON envelope on brokers you already run, such as Redis, RabbitMQ or Kafka, with no PHP `serialize()` on the wire. Documentation: [babelqueue.com](https://babelqueue.com).
+
 > **Polyglot Queues, Simplified.** A drop-in Laravel queue driver that produces a
 > strict, language-agnostic JSON envelope — so Go, Python, Java, .NET and Node.js
 > services can consume your jobs without PHP's `serialize()`.
@@ -21,7 +23,7 @@ wire contract are documented at **[babelqueue.com](https://babelqueue.com)**.
 ## Requirements
 
 - PHP `^8.3`
-- Laravel `^11.52 | ^12.57`
+- Laravel `^11.52 | ^12.57 | ^13.6`
 - Redis **or** RabbitMQ
 
 ## Installation
@@ -274,6 +276,14 @@ later delivery re-runs it. A message with no usable `meta.id` always runs
 (fail-open).
 
 ## Known limits
+
+**Redis Cluster (`babelqueue-redis`).** The queue name is used as given: put a hash tag in it (for example
+`{default}`) and use the same name in every producer and consumer. Laravel 13's stock `redis` driver adds a tag to an
+untagged name by itself; `babelqueue-redis` does not, so that the key stays the one the other SDKs read.
+
+**SQS `overflow` and `credential_cache` (`babelqueue-sqs`).** These two settings of Laravel 13's stock `sqs` driver
+are ignored. `overflow` would replace a large envelope with a pointer into a PHP cache that no other SDK can read, so a
+message over the SQS size limit is rejected by SQS.
 
 **Redis retry (`babelqueue-redis`).** `pop()` delegates to Laravel's `RedisQueue::pop`, whose atomic
 reserve/migrate step is a Lua script that decodes and re-encodes the body with Redis' bundled `cjson`. On every retry

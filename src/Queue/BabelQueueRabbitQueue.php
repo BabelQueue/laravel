@@ -88,6 +88,48 @@ class BabelQueueRabbitQueue extends Queue implements QueueContract
     }
 
     /**
+     * Get the number of pending jobs: on RabbitMQ, the ready messages {@see size()} reports.
+     *
+     * The four inspection methods are part of the queue contract since Laravel 13.
+     *
+     * @param  string|null  $queue
+     */
+    public function pendingSize($queue = null): int
+    {
+        return $this->size($queue);
+    }
+
+    /**
+     * Always 0: AMQP reports no count of messages a delayed exchange is holding back.
+     *
+     * @param  string|null  $queue
+     */
+    public function delayedSize($queue = null): int
+    {
+        return 0;
+    }
+
+    /**
+     * Always 0: a passive declare does not report unacknowledged messages.
+     *
+     * @param  string|null  $queue
+     */
+    public function reservedSize($queue = null): int
+    {
+        return 0;
+    }
+
+    /**
+     * Always null: AMQP cannot peek at the oldest message without consuming it.
+     *
+     * @param  string|null  $queue
+     */
+    public function creationTimeOfOldestPendingJob($queue = null): ?int
+    {
+        return null;
+    }
+
+    /**
      * Push a new job onto the queue.
      *
      * @param  \BabelQueue\Contracts\ShouldQueuePolyglot|object|string  $job

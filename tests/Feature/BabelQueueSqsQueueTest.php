@@ -67,6 +67,78 @@ final class BabelQueueSqsQueueTest extends TestCase
         $this->assertNotSame('', $attrs['bq-trace-id']['StringValue']);
     }
 
+    /**
+     * A client recording every message, sent one by one or in a batch: Laravel's `bulk()` takes either route
+     * depending on its version.
+     *
+     * @param  list<array<string, mixed>>  $sent
+     */
+    private function recordingClient(array &$sent): SqsClient
+    {
+        $sqs = Mockery::mock(SqsClient::class);
+        $sqs->shouldReceive('sendMessage')->andReturnUsing(function (array $args) use (&$sent): Result {
+            $sent[] = $args;
+
+            return new Result(['MessageId' => 'sqs-1']);
+        });
+        $sqs->shouldReceive('sendMessageBatch')->andReturnUsing(function (array $args) use (&$sent): Result {
+            array_push($sent, ...array_values($args['Entries']));
+
+            return new Result(['Successful' => [], 'Failed' => []]);
+        });
+
+        return $sqs;
+    }
+
+    public function test_bulk_sends_polyglot_jobs_as_envelopes_with_contract_attributes(): void
+    {
+        $sent = [];
+        $this->queue($this->recordingClient($sent))->bulk([new SqsOrderJob(), new SqsDelayedOrderJob(), new SqsPlainJob()]);
+
+        $this->assertCount(3, $sent);
+
+        foreach ([$sent[0], $sent[1]] as $message) {
+            $env = json_decode($message['MessageBody'], true);
+            $this->assertSame('urn:babel:orders:created', $env['job'], $message['MessageBody']);
+            $this->assertSame(['order_id' => 7], $env['data']);
+            $this->assertSame('urn:babel:orders:created', $message['MessageAttributes']['bq-job']['StringValue']);
+            $this->assertSame($env['meta']['id'], $message['MessageAttributes']['bq-message-id']['StringValue']);
+        }
+
+        $this->assertArrayNotHasKey('DelaySeconds', $sent[0]);
+        $this->assertSame(30, $sent[1]['DelaySeconds']);
+
+        // The standard job of the same batch is still a plain Laravel payload.
+        $this->assertArrayHasKey('displayName', json_decode($sent[2]['MessageBody'], true));
+        $this->assertArrayNotHasKey('MessageAttributes', $sent[2]);
+    }
+
+    public function test_bulk_honours_the_delay_attribute_of_laravel_13(): void
+    {
+        if (! class_exists(\Illuminate\Queue\Attributes\Delay::class)) {
+            $this->markTestSkipped('The #[Delay] attribute arrived in Laravel 13.');
+        }
+
+        $sent = [];
+        $this->queue($this->recordingClient($sent))->bulk([new SqsAttributeDelayedOrderJob()]);
+
+        $this->assertSame(45, $sent[0]['DelaySeconds']);
+        $this->assertSame('urn:babel:orders:created', json_decode($sent[0]['MessageBody'], true)['job']);
+    }
+
+    public function test_bulk_of_standard_jobs_stays_on_laravels_own_path(): void
+    {
+        $sent = [];
+        $this->queue($this->recordingClient($sent))->bulk([new SqsPlainJob(), new SqsPlainJob()]);
+
+        $this->assertCount(2, $sent);
+
+        foreach ($sent as $message) {
+            $this->assertArrayHasKey('displayName', json_decode($message['MessageBody'], true));
+            $this->assertArrayNotHasKey('MessageAttributes', $message);
+        }
+    }
+
     public function test_pop_wraps_the_reserved_job_as_a_polyglot_consume_job(): void
     {
         $env = '{"job":"urn:babel:orders:created","trace_id":"trace-9","data":{"order_id":7},'
@@ -326,6 +398,44 @@ final class BabelQueueSqsQueueTest extends TestCase
 }
 
 final class SqsOrderJob implements ShouldQueuePolyglot
+{
+    public function getBabelUrn(): string
+    {
+        return 'urn:babel:orders:created';
+    }
+
+    /** @return array<string, mixed> */
+    public function toPayload(): array
+    {
+        return ['order_id' => 7];
+    }
+}
+
+final class SqsPlainJob
+{
+    public function handle(): void
+    {
+    }
+}
+
+final class SqsDelayedOrderJob implements ShouldQueuePolyglot
+{
+    public int $delay = 30;
+
+    public function getBabelUrn(): string
+    {
+        return 'urn:babel:orders:created';
+    }
+
+    /** @return array<string, mixed> */
+    public function toPayload(): array
+    {
+        return ['order_id' => 7];
+    }
+}
+
+#[\Illuminate\Queue\Attributes\Delay(45)]
+final class SqsAttributeDelayedOrderJob implements ShouldQueuePolyglot
 {
     public function getBabelUrn(): string
     {

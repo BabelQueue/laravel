@@ -15,13 +15,11 @@ env:
   # trusted from a mutable tag. Bump together with BQ_CONFORMANCE_VERSION.
   BQ_FETCH_SH_SHA256: 8bb6ba567b288fb0ac71a70fd17041b2503df119e01998d76fdad372570bf849
 
-  # Composer 2.9+ excludes advisory-affected versions during resolution. The whole
-  # Laravel 11.x line (through v11.54.0) is flagged by advisory PKSA-mdq4-51ck-6kdq
-  # with no patched 11.x release, so this is needed ONLY for the Testbench ^9
-  # (Laravel 11) legs. Laravel 12.x is clean (Testbench ^10 resolves without it),
-  # so the env var is harmless on those legs. CI, not a deployment.
-  # Re-checked 2026-06-06 (Composer 2.9.5): still required for the ^9 legs. Drop it
-  # once a patched Laravel 11.x clears the advisory, or once 11 support is dropped.
+  # Composer 2.9+ excludes advisory-affected versions during resolution. Needed for the
+  # Testbench ^9 (Laravel 11) legs, whose whole line is flagged (PKSA-mdq4-51ck-6kdq, no
+  # patched 11.x), and for the lowest-deps legs, which pin floors (12.57, 13.6) that later
+  # advisories cover. The highest-deps ^10 / ^11 legs resolve without it. CI, not a
+  # deployment. Drop it once 11 support is dropped and the floors are advisory-free.
   COMPOSER_NO_SECURITY_BLOCKING: "1"
 
 jobs:
@@ -32,15 +30,18 @@ jobs:
       fail-fast: false
       matrix:
         php: ['8.3', '8.4']
-        testbench: ['^9.0', '^10.0']
+        testbench: ['^9.0', '^10.0', '^11.0']
         deps: ['highest']
         include:
-          # Lowest-deps legs pin the supported floor (PHP 8.3, Laravel 11.52 / 12.57, PHPUnit 11.5).
+          # Lowest-deps legs pin the supported floor (PHP 8.3, Laravel 11.52 / 12.57 / 13.6, PHPUnit 11.5).
           - php: '8.3'
             testbench: '^9.0'
             deps: lowest
           - php: '8.3'
             testbench: '^10.0'
+            deps: lowest
+          - php: '8.3'
+            testbench: '^11.0'
             deps: lowest
     # The results.json this job writes must report the behavioural redis_layout blocks as pass, not skipped
     # (manifest runner contract): a live redis:7 plus BQ_REQUIRE_REDIS makes an unreachable Redis a failure.

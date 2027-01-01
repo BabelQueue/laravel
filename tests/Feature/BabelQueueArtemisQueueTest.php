@@ -228,6 +228,35 @@ final class BabelQueueArtemisQueueTest extends TestCase
         $this->assertSame(0, $this->makeQueue($stomp)->size('orders'));
     }
 
+    public function test_bulk_publishes_polyglot_jobs_as_envelopes(): void
+    {
+        $bodies = [];
+        $stomp = Mockery::mock(StatefulStomp::class);
+        $stomp->shouldReceive('send')->twice()->andReturnUsing(function (string $destination, Message $m) use (&$bodies): bool {
+            $bodies[] = $m->getBody();
+
+            return true;
+        });
+
+        $this->makeQueue($stomp)->bulk([new ArtemisOrderJob(), new ArtemisOrderJob()]);
+
+        $this->assertCount(2, $bodies);
+
+        foreach ($bodies as $body) {
+            $this->assertSame('urn:babel:orders:created', json_decode($body, true)['job'], $body);
+        }
+    }
+
+    public function test_the_laravel_13_inspection_methods_report_nothing(): void
+    {
+        $queue = $this->makeQueue(Mockery::mock(StatefulStomp::class));
+
+        $this->assertSame(0, $queue->pendingSize('orders'));
+        $this->assertSame(0, $queue->delayedSize('orders'));
+        $this->assertSame(0, $queue->reservedSize('orders'));
+        $this->assertNull($queue->creationTimeOfOldestPendingJob('orders'));
+    }
+
     public function test_later_with_a_standard_job_sets_the_scheduled_delay(): void
     {
         $captured = null;
