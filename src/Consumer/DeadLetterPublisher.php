@@ -75,6 +75,11 @@ final class DeadLetterPublisher
         $rawBody = $message->getRawBody();
         $queue = (string) $message->getQueue();
 
+        // An SQS job's queue is its URL: the record names the queue (`.fifo` kept), as every other driver's does.
+        if ($message instanceof SqsJob) {
+            $queue = BabelQueueSqsQueue::queueName($queue);
+        }
+
         // A poison copy (reason `poison`, which the reserve script flags even for a body PHP can decode, e.g. 1e400)
         // is written byte-for-byte by PoisonCopy (it cannot fail on the body: invalid UTF-8,
         // 1e400, ...), like php-sdk's Consume\DeadLetterPublisher; encode() would reshape a rejected list

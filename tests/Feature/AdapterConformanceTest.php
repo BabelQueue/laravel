@@ -494,8 +494,8 @@ final class AdapterConformanceTest extends TestCase
             }
         }, 'attribute_projection');
 
-        // §3.6: attempts = max(body.attempts, ApproximateReceiveCount - 1). The drop-in driver surfaces the
-        // native count unreconciled, so the cases it cannot satisfy are listed in conformance-known-gaps.json.
+        // §3.5: attempts = max(body.attempts, ApproximateReceiveCount - 1), 0-based: the attempts made before this
+        // delivery. The job's attempts() is Laravel's count, which includes this delivery: one more.
         ConformanceResults::each('sqs', function (array $case): void {
             $body = $this->fixture(['file' => 'fixtures/order-created.json']);
             $decoded = json_decode($body, true, 512, JSON_THROW_ON_ERROR);
@@ -510,7 +510,7 @@ final class AdapterConformanceTest extends TestCase
             // failure (reported as an assertion); any other ErrorException is rethrown (see SqsAttempts).
             $attempts = SqsAttempts::read(static fn (): int => $job->attempts(), ! isset($case['approximate_receive_count']));
 
-            self::assertSame((int) $case['expected_attempts'], $attempts, 'attempts');
+            self::assertSame((int) $case['expected_attempts'], $attempts - 1, 'attempts before this delivery');
         }, 'attempts_reconciliation');
 
         ConformanceResults::each('sqs', function (array $case): void {
@@ -626,9 +626,8 @@ final class AdapterConformanceTest extends TestCase
             }
         }, 'property_projection');
 
-        // §7.5: attempts = max(body.attempts, delivery-count), 0-based. The drop-in driver reads the
-        // bq_attempts STOMP header (or the body) and adds one, so the cases it cannot satisfy are listed in
-        // conformance-known-gaps.json.
+        // §7.5: attempts = max(body.attempts, delivery-count), 0-based: the attempts made before this delivery.
+        // The job's attempts() is Laravel's count, which includes this delivery: one more.
         ConformanceResults::each('artemis', function (array $case): void {
             $body = $this->fixture(['file' => 'fixtures/order-created.json']);
             $decoded = json_decode($body, true, 512, JSON_THROW_ON_ERROR);
@@ -645,7 +644,7 @@ final class AdapterConformanceTest extends TestCase
 
             $job = $this->artemisQueue($stomp)->pop('orders');
             self::assertInstanceOf(BabelQueueArtemisJob::class, $job);
-            self::assertSame((int) $case['expected_attempts'], $job->attempts(), 'attempts');
+            self::assertSame((int) $case['expected_attempts'], $job->attempts() - 1, 'attempts before this delivery');
         }, 'attempts_reconciliation');
 
         ConformanceResults::each('artemis', function (array $case): void {

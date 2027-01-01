@@ -207,6 +207,10 @@ Run a worker against the polyglot connection like any other:
 php artisan queue:work bq-redis
 ```
 
+`--tries=N` runs a handler at most N times on every `babelqueue-*` connection, and `attempts()` counts the current
+delivery, so it is `1` on the first one. The `attempts` counter on the wire keeps its own meaning: attempts made before
+the delivery.
+
 ### Unknown URNs
 
 `config/babelqueue.php` → `on_unknown_urn`: `fail` (default) · `delete` ·
@@ -263,7 +267,8 @@ the stock `sqs` connection named in `dead_letter.connection`) the DLQ defaults t
 Permanently-failed (and, with `on_unknown_urn => 'dead_letter'`, unroutable)
 messages are republished to the DLQ as the **same** envelope plus an additive
 `dead_letter` block (`reason`, `error`, `failed_at`, `original_queue`,
-`attempts`, `lang`). Because the DLQ is an ordinary queue, any SDK can triage it.
+`attempts`, `lang`). `original_queue` is the queue's name, on SQS too (`orders`, `orders.fifo`), not its URL. Because
+the DLQ is an ordinary queue, any SDK can triage it.
 
 **With the DLQ disabled** (ADR-0044) an exhausted job and an unknown URN under `fail` go to `failed_jobs`, as before
 (Laravel's own mechanism owns the terminal decision). `on_unknown_urn => 'dead_letter'` never writes a record while the

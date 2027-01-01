@@ -95,17 +95,16 @@ class BabelQueueArtemisJob extends Job implements PolyglotMessage
     }
 
     /**
-     * Attempts made before this delivery (broker-bindings.md §7.5):
-     * `max(body.attempts, delivery-count)`, where the AMQP `delivery-count` is 0-based (0 on a
-     * first delivery) and maps directly, with no -1. A first delivery therefore reads 0, and the
-     * count a runtime recorded on republish is never lowered by the broker's own count.
+     * Number of times this job has been attempted (this delivery included), as Laravel's worker compares it with
+     * `--tries`.
      *
-     * This differs from the 1-based count Laravel's workers usually see, on `babelqueue-artemis`
-     * connections only (GR-6).
+     * The attempts made before this delivery are `max(body.attempts, delivery-count)` (broker-bindings.md §7.5),
+     * where the AMQP `delivery-count` is 0-based (0 on a first delivery) and maps directly, with no -1, so the count
+     * a runtime recorded on republish is never lowered by the broker's own count.
      */
     public function attempts(): int
     {
-        return max($this->priorAttempts(), $this->deliveryCount());
+        return max($this->priorAttempts(), $this->deliveryCount()) + 1;
     }
 
     /**
@@ -128,7 +127,7 @@ class BabelQueueArtemisJob extends Job implements PolyglotMessage
         parent::release($delay);
 
         // Republish first (at-least-once), then ack the original delivery.
-        $this->artemis->republish($this->frame, $this->queue, $this->attempts() + 1, (int) $delay);
+        $this->artemis->republish($this->frame, $this->queue, $this->attempts(), (int) $delay);
 
         $this->artemis->ackFrame($this->frame);
     }

@@ -9,6 +9,24 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+## [1.13.2] - 2027-01-01
+
+The wire format does not change; the envelope stays at `schema_version: 1`, and no value written to a queued body or
+message header changes.
+
+### Fixed
+- **`--tries=N` means N runs on `babelqueue-sqs` and `babelqueue-artemis`.** Their jobs reported 0 attempts on the
+  first delivery, and Laravel's worker counts the current delivery, so a failing handler ran N+1 times (`--tries=1` ran
+  it twice). It now runs N times, as on Redis and RabbitMQ. **Check your worker settings:** a job that relied on the
+  extra run needs a higher `--tries`.
+- A dead-letter copy of an SQS message names its source queue in `dead_letter.original_queue` (`orders`,
+  `orders.fifo`) instead of carrying the queue URL. The dead-letter queue's own name and address do not change.
+
+### Changed
+- On `babelqueue-sqs` and `babelqueue-artemis`, `attempts()`, as a handler, `failed()` and your own code see it, now
+  starts at 1 instead of 0. Code that compares it with a number needs the same shift. `dead_letter.attempts` and the
+  `attempts` of the terminal drop warning follow it: after `--tries=3` the record says `3`.
+
 ## [1.13.1] - 2027-01-01
 
 The wire format does not change; the envelope stays at `schema_version: 1`.
